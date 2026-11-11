@@ -24,9 +24,14 @@ import com.xiaozhi.android.audio.MicForegroundPolicy
 import com.xiaozhi.android.audio.MicSelfHealPolicy
 import com.xiaozhi.android.audio.MusicPlayerManager
 import com.xiaozhi.android.audio.OpusCodec
+import com.xiaozhi.android.audio.SelfEchoSttFilter
+import com.xiaozhi.android.audio.SelfListenSession
 import com.xiaozhi.android.audio.XiaozhiForegroundService
 import com.xiaozhi.android.config.ConfigManager
+import com.xiaozhi.android.control.ApiService
 import com.xiaozhi.android.control.CommandExecutor
+import com.xiaozhi.android.control.LyricKit
+import com.xiaozhi.android.control.NeteaseSong
 import com.xiaozhi.android.model.DeviceState
 import com.xiaozhi.android.network.ResultWaitWatchdogPolicy
 import com.xiaozhi.android.network.WebSocketManager
@@ -37,6 +42,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -60,6 +66,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 识别器 stopListening/destroy 后系统异步归还音频输入，短暂等待可显著降低
         // B1 观测到残留会话的概率（等待期间事件驱动，不会阻塞真实释放事件）
         private const val WAKE_RELEASE_GRACE_MS = 200L
+
+        // ==================== 清唱（sing_song）参数（方案 §5.1/§6.5） ====================
+        // 点名模式「搜歌+抓词」总预算：远小于 ResultWaitWatchdogPolicy 的 tts-start 15s
+        // 看门狗；超时立即走即兴兜底，保证任何网络状况下总时长有界（无卡死、无静音悬挂）
+        private const val SING_LYRIC_FETCH_BUDGET_MS = 4_000L
+        // R2 误路由观测窗：sing_song 触发后该窗口内 play_music 跟进 → SING_OVERLAP_SUSPECT
+        private const val SING_OVERLAP_WINDOW_MS = 60_000L
+
+        // ==================== 手机自声识别控制（v2.5.0 设计附录） ====================
+        // L2 TTS 尾句参照保留窗：播报出声结束后尾句文本仍作为 L2 匹配参照的时长
+        //（兜 AEC 失效机型的长混响尾音，§6-R7）
+        private const val TTS_TAIL_KEEP_MS = 3_000L
+        // L3 限时会话时长（§4.5，超时自动恢复默认态）
+        private const val SELF_LISTEN_TIMEOUT_MS = 20_000L
+        // L3 会话心跳节拍（设计 §4.5「200ms UI 心跳」等价实现：会话期本地 ticker，
+        // 仅会话激活时存在，空窗零开销——代码库中无全局 200ms 心跳可复用，见变更说明）
+        private const val SELF_LISTEN_TICK_MS = 200L
+        // play_music 起播后异步抓 LRC 预算（§4.3：best-effort，失败仅降级 L2 参照，
+        // 不阻塞播放；口径与 sing_song SING_LYRIC_FETCH_BUDGET_MS 同源）
+        private const val SELF_LRC_FETCH_BUDGET_MS = 4_000L
+        // 弱先验轮询限频：AudioManager.isMusicActive 是跨进程 binder 查询，
+        // 帧循环 20ms 一帧不可直查，按 200ms 限频缓存（§4.0）
+        private const val IS_MUSIC_ACTIVE_QUERY_INTERVAL_MS = 200L
     }
 
     private val configManager = ConfigManager(application)
@@ -87,6 +116,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val commandExecutor = CommandExecutor(application)
     val musicPlayer = MusicPlayerManager()
     val updateManager = UpdateManager(application)
+
+    // ==================== 清唱（sing_song，「用自己的声音唱歌」v2.4.0，方案 §5/§6.5） ====================
+    // 取词专用 ApiService：CommandExecutor 内的实例为 private，为不扩大其 API 面
+    // （§6.2 改动清单不含 CommandExecutor），这里单独持有；OkHttpClient 为
+    // ApiService companion 级单例，多实例不产生额外连接池开销。
+    private val lyricApiService = ApiService()
+
+    // sing_song 最近触发时刻（elapsedRealtime 基准；0=从未触发）。
+    // 用途：① R2 误路由观测——play_music 在 SING_OVERLAP_WINDOW_MS 内跟进打 SING_OVERLAP_SUSPECT；
+    // ② 🔴-1 互斥补丁——play_music 在途搜索返回后若 lastSingTriggerAtMs 晚于其请求时刻则放弃播放。
+    // 线程模型（评审🟡-3 更正）：incomingJson 经 viewModelScope（Main.immediate）collect，
+    // handleMcpMessage 实际运行于主线程，本字段读写均在主线程、无竞态；
+    // @Volatile 保留仅为 WS 分发线程模型未来变化时的防御性兜底（当前无害）。
+    @Volatile private var lastSingTriggerAtMs = 0L
+
+    // ==================== 手机自声识别控制（v2.5.0 设计 §4.0/§4.2/§4.5） ====================
+
+    /** L2 结果层安全网（§4.2）：stt 到达时对 TTS 尾句/歌词窗口/歌名做相似度匹配 */
+    private val selfEchoSttFilter = SelfEchoSttFilter()
+
+    /** L3 限时会话（§4.5）：语音指令进入，超时/语音停止/断连退出；时钟用单调 elapsedRealtime */
+    private val selfListenSession = SelfListenSession(
+        timeoutMs = SELF_LISTEN_TIMEOUT_MS,
+        clock = SystemClock::elapsedRealtime,
+    )
+
+    /** L3 设置页常开开关（ConfigManager.selfVoiceRecognitionEnabled 热应用镜像） */
+    @Volatile private var selfListenSettingEnabled = false
+
+    /** L3 会话心跳任务（仅会话激活期间存在；驱动 onTick 超时判定，200ms 节拍） */
+    private var selfListenTickJob: Job? = null
+
+    /**
+     * 弱先验缓存（§4.0）：AudioManager.isMusicActive 跨进程查询按 200ms 限频。
+     * 线程模型：pcmData.collect 运行于录音分发上下文（与 listenGate.process 同
+     * 线程域），stt 分支运行于主线程——读写交错最坏情况为「陈旧 ≤200ms 的先验」，
+     * 对门控语义无影响（先验本就是短时窗布尔量），不加锁。
+     */
+    @Volatile private var isMusicActiveCached = false
+    private var isMusicActiveLastQueryMs = 0L
+
+    /** 弱先验查询句柄（惰性单次获取，[isPhoneAudioActive] 各线程共用；API 本身线程安全） */
+    private val audioManager by lazy {
+        getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+
+    /** 设置常开位开启时刻（elapsedRealtime，常开模式的 SELF_LISTEN_SESSION duration 口径） */
+    private var selfListenSettingEnabledAtMs = 0L
+
+    /**
+     * L2 参照：最近 2 句 TTS 文本（§4.2，sentence_start 累积、tts start 清空）。
+     * 尾句保留窗 [ttsTailKeepUntilMs]：播报出声结束后 3s 内仍作为匹配参照
+     * （真实下降沿取自 audioPlayer.isPlayingState，见其 collector）。
+     */
+    private val ttsRecentSentences = ArrayDeque<String>(2)
+    private var ttsTailKeepUntilMs = 0L
 
     // 热词唤醒检测器（检测"珩杬"自动触发聆听）
     private var wakeWordDetector: com.xiaozhi.android.audio.WakeWordDetector? = null
@@ -319,6 +404,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _deviceState.value = DeviceState.CONNECTING
                     }
                     WebSocketManager.ConnectionState.DISCONNECTED -> {
+                        // v2.5.0 §4.5 边界：断连强制退出自声识别会话（防状态悬挂——
+                        // 会话语义是「手机自声与真人声一起上传识别」，通道已断则无意义）
+                        if (selfListenSession.isActive) {
+                            finishSelfListenSession(SelfListenSession.DISCONNECT)
+                        }
                         if (isRunning) {
                             val reason = webSocketManager.disconnectReason.value
                             if (reason != null) {
@@ -352,7 +442,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             // 时，VAD 持续检出人声 ≥1s 即可信放行）；检测器未就绪
                             // （模型加载中）按无 VAD 处理，保持能量主路径不受影响
                             val vadActive = speechEndDetector?.isVadSpeechActive() ?: false
-                            for (frame in listenGate.process(nowMs, rms, pcm, vadActive)) {
+                            // v2.5.0 §4.6-3 播放感知门控接线：手机发声中（强/弱先验
+                            // 聚合）传 playbackActive，L1 在播放期抬升开门门槛/禁 VAD
+                            // 佐证；L3 自声会话（或设置常开）传 selfListenActive，
+                            // 策略内部旁路全部播放门控（§4.5 语义）。非播放期两参
+                            // 均为 false → 与 v2.3.13 逐字节等价（黄金对照门禁）
+                            val playbackActive = isPhoneAudioActive()
+                            val selfListenActive = isSelfListenActive()
+                            for (frame in listenGate.process(
+                                    nowMs, rms, pcm, vadActive,
+                                    playbackActive = playbackActive,
+                                    selfListenActive = selfListenActive
+                            )) {
                                 val encoded = opusCodec.encode(frame)
                                 if (encoded != null) {
                                     webSocketManager.sendAudio(encoded)
@@ -405,6 +506,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             audioPlayer.isPlayingState.collect { playing ->
                 if (!playing && ttsPlaybackActive) {
                     lastTtsPlaybackEndElapsed = SystemClock.elapsedRealtime()
+                    // v2.5.0 §4.2：TTS 尾句参照保留窗——播报出声真实结束（而非
+                    // 服务端 tts stop 消息，其早于本端缓冲播完）后 3s 内，
+                    // 尾句文本仍作为 L2 匹配参照（兜长混响尾音，§6-R7）
+                    ttsTailKeepUntilMs = lastTtsPlaybackEndElapsed + TTS_TAIL_KEEP_MS
                 }
                 ttsPlaybackActive = playing
             }
@@ -613,6 +718,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val state = data["state"]?.jsonPrimitive?.content
                     when (state) {
                         "start" -> {
+                            // v2.5.0 §4.2：新播报开启 → 尾句参照集合换血（旧播报的
+                            // 尾句对新回声不再有参照意义；本播报句子随后经
+                            // sentence_start 重新累积），尾句保留窗同步失效
+                            ttsRecentSentences.clear()
+                            ttsTailKeepUntilMs = 0L
                             _deviceState.value = DeviceState.SPEAKING
                             // v2.3.10：TTS 开始 = 两个等待窗口全部解除（无论 stt 是否
                             // 先到——服务端也可能直接开说），撤销所有结果等待看门狗
@@ -648,6 +758,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         "sentence_start" -> {
                             val text = data["text"]?.jsonPrimitive?.content ?: ""
+                            // v2.5.0 §4.2：TTS 尾句参照累积——保留最近 2 句（滚动），
+                            // 供 L2 兜「播报尾音残余被 ASR 转写回来」场景；
+                            // 空白句（防御）不入列
+                            if (text.isNotBlank()) {
+                                if (ttsRecentSentences.size >= 2) {
+                                    ttsRecentSentences.removeFirst()
+                                }
+                                ttsRecentSentences.addLast(text)
+                            }
                             addLog("AI: $text")
                         }
                     }
@@ -657,6 +776,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // Speech-to-text results
                     val text = data["text"]?.jsonPrimitive?.content ?: ""
                     if (text.isNotEmpty()) {
+                        // ===== v2.5.0 §4.2 L2 结果层安全网（SelfEchoSttFilter） =====
+                        // 兜 L1 两个已知漏放：音乐动态突变瞬间 EMA 滞后误开门、AEC 失效
+                        // 机型 TTS 长混响尾音跨过 holdoff。命中 → 本地拦截：不切
+                        // THINKING、不执行本地命令、不弹「用户:」前缀提示，状态留在
+                        // WAITING_RESULT 等服务端后续消息（能力边界：listen stop 已
+                        // 上报，stt→LLM→tts 是服务端内部流程，客户端拦不住 AI 应答，
+                        // 仅防本地命令误执行 + UI 污染 + 漏放观测，§6-R4）。
+                        // selfListenActive（L3 会话/常开）时过滤器内部直通放行。
+                        val echoVerdict = selfEchoSttFilter.isSelfEcho(
+                            text, buildPlaybackEchoContext(), isSelfListenActive()
+                        )
+                        if (echoVerdict.isSelfEcho) {
+                            // 埋点口径（§6.5）：sim=综合相似度（三判据最大值），
+                            // source=tts|music 归因 L1 的两条漏放路径
+                            Log.i(TAG, "SELF_ECHO_STT_FILTERED{sim=${"%.2f".format(echoVerdict.similarity)}, source=${echoVerdict.source}}")
+                            addLog("🌀 已忽略手机自身声音（${if (echoVerdict.source == "tts") "播报回声" else "音乐回声"}）")
+                            return
+                        }
                         // 评审 🔴-1 修复：任一次成功识别都打断「连续空识别」计数——
                         // 否则 streak 退化为进程累计，正常用户第 2 次空识别起每次都弹升级建议
                         emptySttStreak = 0
@@ -673,6 +810,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // 本地命令解析：直接识别常用语音命令并执行，不依赖服务器 MCP 工具调用
                         parseAndExecuteLocalCommand(text)
                     } else {
+                        // ===== v2.5.0 §4.4-2 播放期空 stt 三抑制 =====
+                        // 播放期收到空 stt 的成因大概率是自声回声段（L1 漏放的音乐
+                        // 片段被服务端转写为空）而非「全零音频」已知问题——若不抑制
+                        // 会：①刷「未识别到内容」骚扰提示；②emptySttStreak 误累计弹
+                        // 升级建议；③400ms 录音自愈重启在音乐里反复触发造成音频断流
+                        // （与 §4.4-3 的 66s 无感滚动目标冲突）。只留埋点观测：
+                        // SELF_ECHO_EMPTY_STT 的分布 = L1 漏放后「空转写」占比。
+                        if (isPhoneAudioActive() && !isSelfListenActive()) {
+                            Log.i(TAG, "SELF_ECHO_EMPTY_STT")
+                            return
+                        }
                         // 空识别结果不能静默吞掉：给用户明确反馈，并触发一次录音自愈重启
                         // （服务端返回空文本通常意味着收到的是无效/全零音频，重开录音可恢复路由）
                         // B5 观测埋点：空 stt = 疑似全零音频送达服务端，dump 快照供用户反馈闭环
@@ -871,13 +1019,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         })
                         add(buildJsonObject {
                             put("name", "play_music")
-                            put("description", "【播放音乐】当用户要求播放歌曲、听音乐、放首歌时调用。在APP内直接播放，不跳转其他应用。例如：播放周杰伦的歌、来一首晴天、放一首夜曲。Args: `query` - 歌曲名或歌手名")
+                            put("description", "【播放音乐】当用户要求播放歌曲、听音乐、放首歌时调用。在APP内直接播放，不跳转其他应用。例如：播放周杰伦的歌、来一首晴天、放一首夜曲。注意：用户明确要求\"用你的声音唱/你亲自唱/你自己唱/你来唱/清唱\"时，请改用 sing_song 工具。Args: `query` - 歌曲名或歌手名")
                             put("inputSchema", buildJsonObject {
                                 put("type", "object")
                                 put("properties", buildJsonObject {
                                     put("query", buildJsonObject { put("type", "string") })
                                 })
                                 put("required", buildJsonArray { add("query") })
+                            })
+                        })
+                        // sing_song（「用自己的声音唱歌」v2.4.0，方案 §2.3）：
+                        // 与 play_music 平行的自声明 MCP 工具，靠服务端 LLM 语义路由消歧，
+                        // 客户端 V1 不做本地正则拦截。触发样例与反例见 §7 触发口径表。
+                        add(buildJsonObject {
+                            put("name", "sing_song")
+                            put("description", "【清唱演唱】仅当用户明确要求助手（AI）用自己的声音唱歌、清唱、不要播放原曲时调用。助手会用语音逐句演唱歌词片段，不播放任何原曲音乐。例如：用你的声音唱歌、用你的声音唱晴天、你亲自唱一首、你自己唱、你来唱晴天给我听、别放音乐了你来唱、清唱一首晴天、你唱首歌吧。注意：用户只说\"唱首歌/来一首/放首歌/播放音乐\"而未明确要求助手本人唱时，请改用 play_music。Args: `query` - 歌曲名(可选，为空则即兴创作演唱)")
+                            put("inputSchema", buildJsonObject {
+                                put("type", "object")
+                                put("properties", buildJsonObject {
+                                    put("query", buildJsonObject { put("type", "string") })
+                                })
+                                put("required", buildJsonArray {})
                             })
                         })
                         add(buildJsonObject {
@@ -955,17 +1117,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Log.i(TAG, "Tool call: $toolName, args=$arguments")
                     addLog("🔧 执行命令: $toolName")
 
+                    // 拦截 sing_song（「用自己的声音唱歌」v2.4.0，方案 §3.1/§5）：
+                    // 助手用自己的声音（TTS）清唱，不播原曲。复用 play_music 拦截样板（结果结构
+                    // content:[{type:text}] 完全一致），硬约束：不动 BargeInPolicy/echoGuard/DeviceState。
+                    if (toolName == "sing_song") {
+                        // 兼容服务端参数名漂移（query/song/name），与 play_music 分支同口径
+                        val singQuery = (arguments["query"] ?: arguments["song"] ?: arguments["name"] ?: "").trim()
+                        val singMode = if (singQuery.isEmpty()) "default" else "named"
+                        Log.i(TAG, "SING_TRIGGERED mode=$singMode query=$singQuery")
+                        addLog(if (singQuery.isEmpty()) "🎤 清唱请求：即兴演唱" else "🎤 清唱请求：$singQuery")
+
+                        // D3 互斥前置：TTS 与 MediaPlayer 同走 USAGE_MEDIA 总线，物理上会叠播，
+                        // 必须在开口唱之前停掉应用内音乐（无论当前是否在播，stop 幂等安全）
+                        val preempted = musicPlayer.playState.value == MusicPlayerManager.PlayState.PLAYING
+                        musicPlayer.stop()
+                        Log.i(TAG, "SING_MUSIC_PREEMPTED=$preempted")
+                        if (preempted) addLog("⏹️ 已停止音乐，切换清唱")
+
+                        // R2 误路由观测锚点：记录触发时刻，play_music 分支 60s 内再触发即打 SING_OVERLAP_SUSPECT
+                        lastSingTriggerAtMs = SystemClock.elapsedRealtime()
+
+                        if (singQuery.isEmpty()) {
+                            // 未点名（default）模式：即兴指令直接经工具结果下发（§3.2-1：
+                            // 少一轮交互、零外部依赖、永远可用），LLM 收到后自行开唱
+                            Log.i(TAG, "SING_IMPROVISE reason=default")
+                            buildJsonObject {
+                                put("content", buildJsonArray {
+                                    add(buildJsonObject {
+                                        put("type", "text")
+                                        put("text", LyricKit.IMPROVISE_INSTRUCTION)
+                                    })
+                                })
+                            }
+                        } else {
+                            // 点名（named）模式：先同步返回 ack（引导 LLM 简短回应，喂饱
+                            // ResultWaitWatchdogPolicy 的 tts-start 15s 看门狗，避免静音悬挂），
+                            // 再异步「搜歌+抓词」（4s 预算）→ sendSystemText 下发演唱指令
+                            viewModelScope.launch { singNamedSong(singQuery) }
+                            buildJsonObject {
+                                put("content", buildJsonArray {
+                                    add(buildJsonObject {
+                                        put("type", "text")
+                                        put("text", "好的，我准备一下《$singQuery》的歌词，马上开始清唱。")
+                                    })
+                                })
+                            }
+                        }
+                    }
                     // 拦截 play_music：在 APP 内搜索并播放，不跳转其他应用
-                    if (toolName == "play_music") {
+                    else if (toolName == "play_music") {
+                        // R2 误路由观测（§6.5）：sing_song 后 60s 内又触发 play_music，
+                        // 提示「你唱首歌吧→唱完立刻放原曲」疑似路由漂移，供埋点统计（不打断正常行为）
+                        if (lastSingTriggerAtMs != 0L &&
+                            SystemClock.elapsedRealtime() - lastSingTriggerAtMs < SING_OVERLAP_WINDOW_MS
+                        ) {
+                            Log.i(TAG, "SING_OVERLAP_SUSPECT=true")
+                        }
                         val musicQuery = arguments["query"] ?: arguments["song"] ?: arguments["name"] ?: ""
                         if (musicQuery.isNotBlank()) {
+                            // 🔴-1（评审）：launch 前记录本播放请求时刻——搜索期间用户改口清唱
+                            // （sing_song 在本请求之后触发）时，搜索返回后据此判定放弃，杜绝
+                            // 「stop 停了个寂寞 → 搜索完成起播 → 音乐与清唱叠播」的竞态缺口
+                            val playRequestedAt = SystemClock.elapsedRealtime()
                             viewModelScope.launch {
                                 addLog("🎵 搜索音乐: $musicQuery")
                                 val musicInfo = commandExecutor.searchMusicForPlay(musicQuery)
+                                // D3 互斥补丁（评审🔴-1）：搜索期间用户改口清唱（sing_song 在本播放
+                                // 请求之后触发）→ 统一放弃播放/未找到播报，让位清唱流，避免音乐在
+                                // 清唱期间起播叠播。sing 早于本请求（含 60s 观测窗内 LLM 双调用）
+                                // 不拦截——R2「先观测不打断」口径不变。
+                                // 守卫必须位于 searchMusicForPlay 返回之后、两个出口之前：「未找到」
+                                // 播报同样让位，避免与演唱指令交错下发。
+                                if (lastSingTriggerAtMs > playRequestedAt) {
+                                    Log.i(TAG, "SING_PLAY_ABORTED=true")
+                                    addLog("⏭️ 已切换清唱，跳过音乐播放")
+                                    return@launch
+                                }
                                 if (musicInfo != null) {
                                     addLog("▶️ 播放: ${musicInfo.name} - ${musicInfo.artist}")
                                     musicPlayer.play(musicInfo.playUrl, musicInfo.name, musicInfo.artist, musicInfo.headers)
                                     webSocketManager.sendSystemText("正在播放：${musicInfo.name}，歌手：${musicInfo.artist}")
+                                    // v2.5.0 §4.3：起播即异步 best-effort 抓 LRC 挂载到
+                                    // MusicPlayerManager（L2 歌词参照供给；失败仅降级
+                                    // 「歌名 歌手」匹配，不阻塞播放）；同步进行、4s 预算
+                                    fetchAndAttachLyrics(musicInfo.name, musicInfo.artist)
                                 } else {
                                     addLog("⚠️ 未找到音乐")
                                     webSocketManager.sendSystemText("抱歉，未找到相关音乐，请换个关键词试试")
@@ -1029,6 +1264,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Log.d(TAG, "Sent MCP response for $method")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to handle MCP message: ${e.message}")
+        }
+    }
+
+    /**
+     * sing_song 点名模式异步取词流程（「用自己的声音唱歌」v2.4.0，方案 §5.1）。
+     *
+     * 链路：网易云搜歌 [ApiService.searchNeteaseSong] → 抓 LRC [ApiService.fetchLyrics] →
+     * [LyricKit] 清洗选段（≤12 句/≤90s）→ [WebSocketManager.sendSystemText] 下发演唱指令
+     * （LLM 收到后开始 TTS 演唱，唱歌即标准 SPEAKING 态，打断/看门狗/续听全部走既有链路）。
+     *
+     * 时序安全（§5.1 约束逐条落实）：
+     * - 总预算 [SING_LYRIC_FETCH_BUDGET_MS]=4s（withTimeoutOrNull），远小于 tts-start 15s 看门狗；
+     * - 任何一步失败（搜索 miss/超时/纯音乐/解析为空）→ 即兴演绎兜底指令，无卡死、无静音悬挂；
+     * - 外层 try-catch 兜底保证异步任务永不向 viewModelScope 抛异常。
+     *
+     * 埋点（§6.5）：成功打 SING_LYRICS_OK；失败打 SING_LYRICS_MISS（reason 口径：
+     * search_miss / timeout / empty / api_error）+ SING_IMPROVISE reason=lyrics_miss。
+     */
+    private suspend fun singNamedSong(query: String) {
+        val startedAt = SystemClock.elapsedRealtime()
+        // miss 原因追踪：默认 timeout（withTimeoutOrNull 超时中断时保持该值）
+        var missReason = "timeout"
+        try {
+            // 「搜歌+抓词」整体纳入 4s 预算：搜索内部吞异常返回 null（api_error 归并到 null 语义，
+            // 网络失败与无词不可区分，统一记 api_error——口径见 §6.5 reason 枚举）
+            val fetched: Pair<NeteaseSong, String>? = withTimeoutOrNull(SING_LYRIC_FETCH_BUDGET_MS) {
+                val song = lyricApiService.searchNeteaseSong(query)
+                if (song == null) {
+                    missReason = "search_miss"
+                    null
+                } else {
+                    val lrc = lyricApiService.fetchLyrics(song.id)
+                    if (lrc == null) {
+                        // 抓词失败：接口异常 / 纯音乐（nolyric）/ 无词——对清唱而言都拿不到词
+                        missReason = "api_error"
+                        null
+                    } else {
+                        song to lrc
+                    }
+                }
+            }
+
+            // 歌词清洗选段（≤12 句/≤90s）：拿不到词（fetched=null）或清洗后无正文（全空）
+            // 都走兜底；missReason 口径：search_miss / timeout / api_error / empty
+            var song: NeteaseSong? = null
+            var segment: List<LyricKit.LyricLine> = emptyList()
+            if (fetched != null) {
+                song = fetched.first
+                segment = LyricKit.selectSegment(LyricKit.parse(fetched.second))
+                if (segment.isEmpty()) missReason = "empty"
+            }
+
+            if (song == null || segment.isEmpty()) {
+                // 兜底（§5.3）：歌词取不到 → 引导 LLM 先自然致歉、再即兴演绎（基于其对该曲的
+                // 了解或原创小曲），指令同样经 sendSystemText 下发，链路形态与正常路径一致
+                Log.i(TAG, "SING_LYRICS_MISS query=$query reason=$missReason")
+                Log.i(TAG, "SING_IMPROVISE reason=lyrics_miss")
+                addLog("✨ 未找到歌词，即兴演绎")
+                webSocketManager.sendSystemText(LyricKit.buildImproviseFallbackInstruction(query))
+                return
+            }
+
+            // 成功：组装演唱指令下发。歌词文本由 LLM 演绎输出，TTS 链路按既有 sentence_start
+            // 分句控节奏（一行 LRC = 一句，指令中已要求句间自然停顿）
+            val fetchMs = SystemClock.elapsedRealtime() - startedAt
+            Log.i(TAG, "SING_LYRICS_OK song=${song.name} lines=${segment.size} fetchMs=$fetchMs")
+            addLog("📖 歌词就绪（${segment.size} 句），开始清唱")
+            webSocketManager.sendSystemText(
+                LyricKit.buildSingInstruction(song.name, song.artist, segment)
+            )
+        } catch (e: Exception) {
+            // 理论不可达（ApiService/LyricKit 均吞异常），防御性兜底：保证任何异常都有出口
+            Log.e(TAG, "SING flow unexpected error: ${e.message}")
+            Log.i(TAG, "SING_LYRICS_MISS query=$query reason=api_error")
+            Log.i(TAG, "SING_IMPROVISE reason=lyrics_miss")
+            addLog("✨ 未找到歌词，即兴演绎")
+            try {
+                webSocketManager.sendSystemText(LyricKit.buildImproviseFallbackInstruction(query))
+            } catch (ignore: Exception) {
+                // WS 已断开等极端场景：放弃下发，交由既有断连恢复链路处理
+                Log.w(TAG, "Fallback instruction send failed: ${ignore.message}")
+            }
         }
     }
 
@@ -1391,6 +1708,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopListening() {
+        // ===== v2.5.0 §6.5 SELF_ECHO_GATE_BLOCKED 会话级汇总埋点 =====
+        // 本轮聆听「播放门控期被抬升门槛挡下的帧数」（达到常规门槛但未达抬升
+        // 门槛）。stopListening 是所有收尾路径的必经点（注释见下），且先于下一次
+        // onListeningStart 的计数清零 → 每轮聆听至多输出一条；frames>0 才输出，
+        // 非播放会话零打扰。联动 currentPlaybackFloorRms/currentOpenThresholdRms
+        // 供 §6-R1（播乐中轻声指令被挡）的分布归因。
+        val gateBlockedFrames = listenGate.playbackGateBlockedLoudFrames
+        if (gateBlockedFrames > 0L) {
+            Log.i(TAG, "SELF_ECHO_GATE_BLOCKED{frames=$gateBlockedFrames, " +
+                "playback_floor_rms=${listenGate.currentPlaybackFloorRms()}, " +
+                "open_threshold_rms=${listenGate.currentOpenThresholdRms()}")
+        }
         // 撤销在途的自适应端点收尾任务（v2.3.9.1）：用户手动停止/状态切换时，
         // 不能让宽限计时任务稍后误发 stop。若本方法由收尾任务自身调用，
         // 自取消无副作用——协程取消是协作式的，方法内无挂起点，剩余语句照常执行
@@ -1674,6 +2003,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!listenGate.everOpened) {
             Log.w(TAG, "ListenGate 漏判观测: 本地VAD判定说完(${durationMs}ms)但上传门从未打开，本次语音未上传服务端")
             dumpMicDiagnostics("GATE_NEVER_OPENED")
+            // ===== v2.5.0 §4.4-1 播放期伪端点守卫（自声主导的假"说完"） =====
+            // 播放中（TTS尾音/音乐）+ 上传门从未开 + 非L3会话 → 这句"说完"的声源
+            // 大概率是手机自己（VAD 只判人声特征，音乐人声必污染）——收尾上报
+            // listen stop 只会换来一次空 stt 的无谓往返。吞掉收尾：取消在途收尾
+            // 任务、reset 端点协调器（世代归零，下一段从头计时）继续等真人开门。
+            // 兜底：60s 聆听看门狗强制收尾 → 空 stt 走 §4.4-2 三抑制 → ~66s 无感
+            // 滚动一轮（设计 §4.4-3，看门狗零改动复用）。
+            // everOpened=true（本会话真人开过门）则不吞——收尾正常（约束③）。
+            if (isPhoneAudioActive() && !isSelfListenActive()) {
+                Log.i(TAG, "SELF_ECHO_ENDPOINT_SWALLOWED{duration_ms=$durationMs}")
+                // 用户文案复用本漏判观测位：播放期成因大概率是「被音乐盖住」（回声底
+                // 抬升门槛挡下），给出可行动指引而非泛泛的"音量偏轻"
+                addLog("🎵 音乐播放中，你的声音被音乐盖住未能识别（可暂停音乐或大声一点）")
+                pendingEndpointJob?.cancel()
+                endpointCoordinator.reset()
+                return
+            }
             // v2.3.10：用户可见提示——整句被上传门槛挡下、服务端一个字都没收到，
             // 后续必然「未识别到内容」。明确告知原因（而不是让用户面对无解释的
             // "识别不出"），上传门槛治理本身保持不变（守噪音治理成果）
@@ -1805,6 +2151,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 vadAutoStopEnabled = configManager.isVadEnabled()
+                // ===== v2.5.0 §4.5-2 L3 设置常开开关热应用（无需重启聆听） =====
+                // 组合口径 isSelfListenActive = 会话激活 || 设置常开：开关位即时生效，
+                // 常开语义=「等效永久自声识别会话」（L1 旁路/端点守卫旁路/L2 停用）。
+                // 埋点：常开位开→关时按 setting_toggle→setting_off 口径出一条
+                // SELF_LISTEN_SESSION（duration=常开持续时长，§4.5 状态机）
+                val newSelfListen = configManager.isSelfVoiceRecognitionEnabled()
+                if (newSelfListen != selfListenSettingEnabled) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (newSelfListen) {
+                        selfListenSettingEnabledAtMs = now
+                        addLog("🎧 已开启「识别手机声音」常开模式")
+                    } else {
+                        val durationMs = if (selfListenSettingEnabledAtMs > 0L) {
+                            now - selfListenSettingEnabledAtMs
+                        } else 0L
+                        selfListenSettingEnabledAtMs = 0L
+                        // 限时语音会话（若有）不受常开位关闭影响——独立状态位，
+                        // 由自身超时/语音停止/断连路径收口（§4.5 边界）
+                        addLog("🎧 已关闭「识别手机声音」，恢复默认模式")
+                        Log.i(TAG, "SELF_LISTEN_SESSION{enter_reason=${SelfListenSession.ENTER_SETTING_TOGGLE}, " +
+                            "exit_reason=${SelfListenSession.SETTING_OFF}, duration_ms=$durationMs}")
+                    }
+                    selfListenSettingEnabled = newSelfListen
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "应用语音设置失败: ${e.message}")
             }
@@ -2010,9 +2380,212 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         webSocketManager.sendSystemText(prompt)
     }
 
+    // ==================== 手机自声识别控制 v2.5.0：聚合先验/上下文供给/会话管理（设计 §4.0/§4.2/§4.5） ====================
+
+    /**
+     * 手机发声中（聚合先验，§4.0）：三个发声源按强弱先验聚合——
+     *  ① TTS 缓冲出声（ttsPlaybackActive，强先验：本端已知。状态机互斥下
+     *     LISTENING 期的残余存活形态 = tts stop 后缓冲仍在冲刷的尾音窗，恰是
+     *     回声残余需要门控的窗口，§6-R7）；
+     *  ② 应用内音乐 playState ∈ {PLAYING, LOADING}（强先验，含起播缓冲期——
+     *     LOADING 时扬声器尚未出声但即将出声，提前抬门防止起播瞬间的静音帧
+     *     被误判「环境安静」而开门）；
+     *  ③ 外部音乐 isMusicActive（弱先验，200ms 限频的跨进程查询，无法区分
+     *     哪个 App 在放，但「有第三方媒体在响」对本门控语义已足够）。
+     *
+     * 线程模型：录音帧循环（LISTENING 门控）/VAD 工作线程（端点守卫）/主线程
+     * （stt 分支）三方调用；各字段为 StateFlow 只读或 @Volatile，无锁安全。
+     */
+    private fun isPhoneAudioActive(): Boolean {
+        // TTS 出声取 @Volatile ttsPlaybackActive 镜像（isPlayingState 的 collector 维护，
+        // 见下方 collector 接线——SharedFlow 无同步 .value，replay 缓存读取不如镜像直白）
+        if (ttsPlaybackActive) return true
+        val musicState = musicPlayer.playState.value
+        if (musicState == MusicPlayerManager.PlayState.PLAYING ||
+            musicState == MusicPlayerManager.PlayState.LOADING
+        ) return true
+        return isMusicActiveLimited()
+    }
+
+    /**
+     * 弱先验限频查询（§4.0）：[AudioManager.isMusicActive] 是跨进程 binder 查询，
+     * 帧循环 20ms/帧不可直查，按 [IS_MUSIC_ACTIVE_QUERY_INTERVAL_MS] 缓存。
+     */
+    private fun isMusicActiveLimited(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - isMusicActiveLastQueryMs >= IS_MUSIC_ACTIVE_QUERY_INTERVAL_MS) {
+            isMusicActiveLastQueryMs = now
+            isMusicActiveCached = audioManager.isMusicActive
+        }
+        return isMusicActiveCached
+    }
+
+    /**
+     * L3 显式自声识别组合态（§4.5-2）：`限时会话激活 || 设置常开`——
+     * 两个入口共享同一位（[SelfListenSession.composeSelfListenActive] 单测固定该口径）。
+     */
+    private fun isSelfListenActive(): Boolean =
+        SelfListenSession.composeSelfListenActive(selfListenSession.isActive, selfListenSettingEnabled)
+
+    /**
+     * 组装 L2 回声匹配上下文（§4.3 供给三源，stt 每次到达时逐次现算）：
+     *  ① TTS 尾句：出声结束 +3s 保留窗内的最近 2 句（兜 AEC 长混响尾音）；
+     *  ② 歌词窗口：应用内音乐 PLAYING 且有 LRC 挂载时，按当前进度 ±4s/±2 行；
+     *  ③ 歌名歌手降级参照：无 LRC 时的最低配匹配源（「在放什么歌」的常见
+     *     误上传转写形态即歌名本身）。
+     * 任一时刻非播放态三源全空 → 过滤器自然全放行（上下文为空 = 无参照）。
+     */
+    private fun buildPlaybackEchoContext(): SelfEchoSttFilter.PlaybackEchoContext {
+        // ① TTS 尾句（保留窗判定用单调时钟，与 isPlayingState collector 同源）
+        val ttsTail = if (ttsTailKeepUntilMs > 0L &&
+            SystemClock.elapsedRealtime() < ttsTailKeepUntilMs
+        ) ttsRecentSentences.toList() else emptyList()
+        // ②③ 应用内音乐参照（主线程调用，MediaPlayer 进度查询安全）
+        var lyricWindow: List<String> = emptyList()
+        var musicMeta: String? = null
+        if (musicPlayer.playState.value == MusicPlayerManager.PlayState.PLAYING) {
+            val song = musicPlayer.currentSong.value
+            if (song != null) {
+                val artist = musicPlayer.currentArtist.value
+                musicMeta = if (artist.isNullOrBlank()) song else "$song $artist"
+                musicPlayer.currentPositionMs()?.let { pos ->
+                    lyricWindow = musicPlayer.lyricWindowAt(pos)
+                }
+            }
+        }
+        return SelfEchoSttFilter.PlaybackEchoContext(ttsTail, lyricWindow, musicMeta)
+    }
+
+    /**
+     * 进入 L3 限时会话（§4.5-1 语音指令入口）：enter + 用户提示 + 起会话期 ticker。
+     * 会话语义：L1 门控旁路 + 端点守卫旁路 + L2 停用（三处消费 [isSelfListenActive]），
+     * 手机自声与真人声一起上传识别；20s 超时 / 「停止听手机」/ 断连 三路退出。
+     */
+    private fun startSelfListenSession(enterReason: String) {
+        selfListenSession.enter(enterReason)
+        Log.i(TAG, "SELF_LISTEN_SESSION_ENTER{reason=$enterReason}")
+        addLog("🎧 正在聆听手机的声音（约20秒，说“停止听手机”结束）")
+        // 会话期 ticker：200ms 节拍驱动 onTick 超时判定（代码库无全局 UI 心跳可复用，
+        // 会话期才有任务、空窗零开销；主线程 delay 保证埋点/提示不乱序）
+        selfListenTickJob?.cancel()
+        selfListenTickJob = viewModelScope.launch(Dispatchers.Main) {
+            while (true) {
+                kotlinx.coroutines.delay(SELF_LISTEN_TICK_MS)
+                // onTick 内部已完成 exit(timeout) 收口（幂等），此处只补埋点+提示
+                if (selfListenSession.onTick()) {
+                    reportSelfListenSessionEnded()
+                    break
+                }
+            }
+        }
+    }
+
+    /**
+     * 会话结束统一收口（埋点 + 用户提示 + 停 ticker）——只读留档、不动会话状态：
+     * 超时路径（onTick 已收口）与外部退出路径（[finishSelfListenSession] 先 exit）
+     * 汊流到此处，保证 SELF_LISTEN_SESSION 埋点语义完整（enter/exit/duration 三元组）。
+     */
+    private fun reportSelfListenSessionEnded() {
+        selfListenTickJob?.cancel()
+        selfListenTickJob = null
+        val exitReason = selfListenSession.lastExitReason ?: return  // 从未进入过会话（防御）
+        val durationMs = selfListenSession.lastDurationMs
+        val enterReason = selfListenSession.currentEnterReason().ifBlank { "unknown" }
+        Log.i(TAG, "SELF_LISTEN_SESSION{enter_reason=$enterReason, exit_reason=$exitReason, duration_ms=$durationMs}")
+        addLog("🎧 已恢复默认模式（手机自身声音不再识别）")
+    }
+
+    /**
+     * 外部退出 L3 会话（§4.5 三路：voice_stop 语音指令 / setting_off / disconnect 断连）。
+     * 幂等：无活跃会话时为空操作（断连分支可能重复触发）。
+     */
+    private fun finishSelfListenSession(exitReason: String) {
+        if (!selfListenSession.isActive) return
+        selfListenSession.exit(exitReason)
+        reportSelfListenSessionEnded()
+    }
+
+    /**
+     * play_music 起播后的异步 best-effort LRC 抓取（§4.3）：
+     * 复用 sing_song 取词链路（searchNeteaseSong → fetchLyrics → LyricKit.parse），
+     * 4s 预算内完成则挂载到 [MusicPlayerManager.attachLyrics]（归属校验防切歌错配），
+     * 失败/超时仅降级 L2 为「歌名 歌手」参照，不阻塞播放不报错。
+     */
+    private fun fetchAndAttachLyrics(songName: String, artist: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val lines = withTimeoutOrNull(SELF_LRC_FETCH_BUDGET_MS) {
+                    val song = lyricApiService.searchNeteaseSong("$songName $artist")
+                        ?: return@withTimeoutOrNull null
+                    val lrcBody = lyricApiService.fetchLyrics(song.id) ?: return@withTimeoutOrNull null
+                    LyricKit.parse(lrcBody).takeIf { it.isNotEmpty() }
+                }
+                if (lines != null) {
+                    musicPlayer.attachLyrics(
+                        "$songName|$artist",
+                        lines.map { MusicPlayerManager.TimedLine(it.timeMs, it.text) }
+                    )
+                    Log.i(TAG, "SELF_LRC_ATTACHED{lines=${lines.size}, song=$songName}")
+                } else {
+                    // 设计 §4.3：降级为仅歌名/歌手匹配（musicMeta 参照仍在），仅留观测
+                    Log.i(TAG, "SELF_LRC_MISS{song=$songName}")
+                }
+            } catch (e: Exception) {
+                // best-effort 兜底：任何异常只丢歌词参照，播放与主链路无感
+                Log.w(TAG, "fetchAndAttachLyrics failed: ${e.message}")
+            }
+        }
+    }
+
     private fun parseAndExecuteLocalCommand(text: String) {
         val lower = text.lowercase().trim()
         Log.d(TAG, "Local command parsing: $text")
+
+        // ★★ v2.5.0 §4.5 L3「听手机」语音指令——优先级最高（先于天气/搜索）：
+        // 处理顺序 ① 会话中「停止」关键词 → ② 「在放什么歌」元数据直答特例 →
+        // ③ 进入会话关键词。直答特例先于进入：APP 自己知道在放什么时永远不开麦
+        // （§1.2「首选应答路径是本地元数据直答」）。
+        if (selfListenSession.isActive && containsAny(lower,
+                "停止听手机", "停止识别手机", "别听手机", "不用听手机", "停止聆听手机")) {
+            finishSelfListenSession(SelfListenSession.VOICE_STOP)
+            return
+        }
+        val asksPlayingMeta = containsAny(lower, "什么歌", "哪首歌", "什么音乐", "什么曲子", "歌名", "这首歌叫什么", "这是什么歌")
+        if (asksPlayingMeta && containsAny(lower, "手机", "现在", "当前", "正在", "放", "播")) {
+            val song = musicPlayer.currentSong.value
+            if (song != null) {
+                // ② 元数据直答（应用内正在播）：本地已知，直接交由 LLM 播报，不开麦识别
+                val artist = musicPlayer.currentArtist.value
+                val metaText = if (artist.isNullOrBlank()) "《$song》" else "《$song》，$artist"
+                addLog("🎵 本地直答：正在播放 $metaText")
+                webSocketManager.sendSystemText(
+                    "（系统提示：用户询问当前正在播放的音乐。设备本地已知当前正在播放 $metaText。" +
+                        "请直接、简洁地向用户播报这一事实，不要调用任何工具。）"
+                )
+                return
+            }
+            if (!isMusicActiveLimited()) {
+                // 应用内无曲目 + 外部也无媒体在响 → 同样本地直答（不进会话空听 20s）
+                addLog("🎵 本地直答：现在没有在播放音乐")
+                webSocketManager.sendSystemText(
+                    "（系统提示：用户询问当前正在播放的音乐，但设备当前没有在播放任何音乐。" +
+                        "请直接向用户播报：现在没有在播放音乐，不要调用任何工具。）"
+                )
+                return
+            }
+            // 应用内无曲目但弱先验有外部音乐 → 本地无元数据可直答，落入③进会话识别
+        }
+        if (containsAny(lower,
+                "听一下手机", "听听手机", "听手机", "识别手机", "手机的声音",
+                "手机在说什么", "手机在唱什么", "手机在放什么", "手机在播什么")) {
+            if (!isPhoneAudioActive()) {
+                // 完全静音时进会话没有意义（无自声可识别），提示后不进入
+                addLog("🎧 当前手机没有在发声（先播放音乐或让我说点什么吧）")
+                return
+            }
+            startSelfListenSession(SelfListenSession.ENTER_VOICE_COMMAND)
+            return
+        }
 
         // ★ 天气优先级最高：含天气/体感/出行词时直接查天气，避免被搜索拦截
         // （如"今天冷吗""出门要带伞吗"含问句词会被误判为搜索）

@@ -51,6 +51,22 @@ package com.xiaozhi.android.audio
  * 构造签名兼容：默认参数 = v2.3.12 固定门槛行为（adaptive=false，既有单测不破坏）；
  * 生产接线用 [adaptive] 工厂方法启用三件套。
  *
+ * v2.5.0 播放感知扩展（「手机自声识别控制」设计 §4.1，L1 主防线）：
+ * 手机自身发声（TTS 播报 / 应用内音乐 / 可探测外部音乐）期间，麦克风必然收到
+ * 回声（扬声器→空气→麦克物理通路，硬件 AEC 失效机型更甚），旧版会把回声当
+ * "用户语音"开门上传 → 服务端转写出伪输入 → AI 对着自家播报/歌词自问自答。
+ * 播放期（[process] 的 playbackActive=true 且 selfListenActive=false）四条行为：
+ *  1. 回声底估计 [playbackFloorRms]：EMA(α=0.2)，仅关门期且出 holdoff 且**低于
+ *     抬升门槛**的帧更新（与底噪 nf 同语义：达阈帧=候选真人/瞬态，不污染基线），
+ *     播放上升沿以首帧 RMS 初始化（跟得上音乐包络）；
+ *  2. 开门门槛抬升：`max(常规门槛, 回声底 × 1.5)`——近场真人 vs 回声物理增益差
+ *     3~10× 的保守下沿，偏召回真人；开门后上传/hangover/预滚逻辑全部不变；
+ *  3. VAD 佐证路径禁用：播放期不累计佐证、armed 不触发观察放行（音乐人声
+ *     必然污染 silero VAD）；
+ *  4. 底噪 nf 不更新（回声不是环境底噪，防止播放期把自适应门槛抬坏）。
+ * 兼容红线（设计 §7 黄金门禁）：playbackActive=false（默认）时行为**逐字节等价
+ * v2.3.13**——全部新增状态变更收敛在 playbackGated 分支内，既有 263+ 单测零破坏。
+ *
  * 时间语义：所有时间参数使用调用方注入的单调时钟毫秒（App 侧用 SystemClock.elapsedRealtime），
  * 本类不读系统时钟，保证可确定性单测。
  */
@@ -93,6 +109,17 @@ class ListenGatePolicy(
     private val noiseFloorWarmupFrames: Int = 25,
     /** VAD 佐证观察放行的武装条件：帧级人声持续时长（方案指定 ≥1s） */
     private val vadCorroborateSpeechMs: Long = 1000L,
+
+    // ==================== v2.5.0 播放感知扩展（手机自声识别控制 §4.1，L1 主防线） ====================
+
+    /** 播放期开门门槛抬升系数：`抬升门槛 = max(常规门槛, 回声底 × 本系数)`。
+     *  依据（设计 §4.1-2）：近场真人 vs 扬声器回声物理增益差 3~10×，取保守下沿 1.5
+     *  偏召回真人（漏识别真人的代价 > 音乐瞬态漏进一帧的代价，后者由 L2 兜底） */
+    private val playbackLiftFactor: Float = 1.5f,
+
+    /** 回声底 EMA 平滑系数（设计 §4.1-1）：时间常数 ≈100ms（50 帧收敛 90%+），
+     *  可跟上音乐包络变化（前奏→副歌的能量跃迁） */
+    private val playbackFloorEmaAlpha: Float = 0.2f,
 ) {
 
     /** 是否处于开门（上传放行）状态 */
@@ -131,6 +158,30 @@ class ListenGatePolicy(
     var observeFallbackArmed: Boolean = false
         private set
 
+    // ==================== v2.5.0 播放感知状态（单线程：仅录音帧循环调用 process） ====================
+
+    /**
+     * 回声底估计（v2.5.0 §4.1-1）：播放期扬声器回声在麦克里的稳态 RMS 基线。
+     *  - 播放上升沿以首帧 RMS 初始化（EMA 冷启动）；
+     *  - 仅「关门期且出 holdoff」做 EMA 更新（开门期/holdoff 期不更新——与底噪 nf
+     *    同语义，防真人叠加与瞬态污染基线）；
+     *  - null = 未初始化（非播放期或上升沿尚未出现，此时抬升门槛不生效）。
+     *  跨会话保留：音乐持续跨聆听会话时基线不重学（与 nf 同生命周期语义）。
+     */
+    private var playbackFloorRms: Float? = null
+
+    /** 上一帧的播放门控态（播放上升沿检测用，纯簿记变量，不影响输出） */
+    private var playbackActivePrev = false
+
+    /**
+     * v2.5.0 观测计数（§6.5 SELF_ECHO_GATE_BLOCKED）：本聆听会话内，播放门控期
+     * 被「抬升门槛」挡下的高能量帧数——即 rms 达到常规门槛（v2.3.13 本可计入
+     * 开门累计）但未达抬升门槛的帧。会话级汇总埋点用（onListeningStart 清零，
+     * MainViewModel 在会话收尾路径读取，每会话至多输出一条），不参与任何输出判定。
+     */
+    var playbackGateBlockedLoudFrames: Long = 0L
+        private set
+
     /**
      * 当前生效的开门门槛（RMS）。
      *  - 固定模式：[openThresholdRms]；
@@ -146,6 +197,10 @@ class ListenGatePolicy(
 
     /** 当前底噪基线估计（未初始化返回 -1f），供诊断打点 */
     fun currentNoiseFloorRms(): Float = noiseFloorRms ?: -1f
+
+    /** 当前回声底估计（v2.5.0 播放感知，未初始化返回 -1f），供诊断打点与真机
+     *  观测（L1 漏放率归因：SELF_ECHO_* 埋点与回声底/抬升门槛联动分析） */
+    fun currentPlaybackFloorRms(): Float = playbackFloorRms ?: -1f
 
     /** 观察放行（VAD 佐证降级路径）是否已武装，供诊断打点 */
     fun isObserveFallbackArmed(): Boolean = observeFallbackArmed
@@ -174,6 +229,8 @@ class ListenGatePolicy(
         // v2.3.13：观察放行撤销武装；底噪基线跨会话保留（见方法注释）
         observeFallbackArmed = false
         vadSpeechStreakMs = 0L
+        // v2.5.0：播放门控观测计数按会话清零（会话级汇总口径，§6.5）
+        playbackGateBlockedLoudFrames = 0L
     }
 
     /**
@@ -186,6 +243,12 @@ class ListenGatePolicy(
      *        录音帧循环轮询，粒度 ~32ms 略滞后于 20ms 音频帧）。仅自适应模式消费：
      *        用于「观察放行」武装判定与放行；默认 false = 无 VAD 信息（观察放行
      *        永不武装，保持旧行为，既有调用/单测兼容）。
+     * @param playbackActive v2.5.0 新增（§4.6-3）：手机发声中（TTS 播报/应用内音乐/
+     *        可探测外部音乐的强/弱先验聚合，由 MainViewModel.isPhoneAudioActive 供给）。
+     *        播放期启用回声底 EMA + 开门门槛抬升 + VAD 佐证禁用 + 底噪不更新；
+     *        默认 false = 非播放期，**逐字节等价 v2.3.13 行为**（黄金对照门禁）。
+     * @param selfListenActive v2.5.0 新增（§4.5 L3）：显式自声识别会话中（语音指令
+     *        限时会话或设置开关常开）→ 旁路全部播放门控逻辑（等效 playbackActive=false）。
      * @return 需要上传的帧（开门：当前帧；开门瞬间：预滚 + 当前帧；
      *         关门且到 keepalive 时刻：当前帧；其余：空列表 = 不上传）
      */
@@ -194,6 +257,8 @@ class ListenGatePolicy(
         rms: Float,
         frame: ShortArray,
         vadActive: Boolean = false,
+        playbackActive: Boolean = false,
+        selfListenActive: Boolean = false,
     ): List<ShortArray> {
         // 预滚缓冲始终维护（关门期间也在滚动，保证开门瞬间有完整上下文）
         preRoll.addLast(frame)
@@ -201,11 +266,53 @@ class ListenGatePolicy(
             preRoll.removeFirst()
         }
 
+        // ===== v2.5.0 播放门控聚合（§4.1）：L3 自声识别会话旁路一切播放逻辑 =====
+        val playbackGated = playbackActive && !selfListenActive
+        // 常规门槛先算（纯函数无副作用）：本帧抬升门槛与回声底更新条件共用
+        val baseThresholdRms = currentOpenThresholdRms()
+        if (playbackGated) {
+            // 播放上升沿：回声底以首帧 RMS 初始化（EMA 冷启动，§4.1-1）。
+            // 音乐跨会话持续时 playbackActivePrev 保持 true，基线不重学（跨会话保留）
+            if (!playbackActivePrev) {
+                playbackFloorRms = rms
+            }
+            // 本帧抬升门槛以「入场时」的回声底计算（判定与基线更新共用同一门槛
+            // 视图，本帧 EMA 更新不反馈进本帧更新条件——避免先更新后判定的
+            // 顺序耦合）
+            val openThresholdNow = maxOf(baseThresholdRms, (playbackFloorRms ?: 0f) * playbackLiftFactor)
+            // 回声底 EMA：仅「关门期且出 holdoff 且低于抬升门槛」的帧更新。
+            // 收尾修复（对照 §4.1-2 与单测黄金用例）：原实现缺「低于门槛」门控，
+            // 真人叠加/音乐突强帧会持续把基线抬高 → 门槛跟着升到能量之上 →
+            // streak 永远凑不满（硬约束③「播乐中真人指令仍可识别」回归）。
+            // 与底噪 nf 同语义：达到/超过门槛的帧 = 候选真人/瞬态，不参与基线。
+            if (!isOpen && nowMs >= holdoffUntilMs && rms < openThresholdNow) {
+                playbackFloorRms = playbackFloorRms?.let { pf ->
+                    pf + playbackFloorEmaAlpha * (rms - pf)
+                } ?: rms
+            }
+        }
+        // 纯簿记：上升沿检测基准（不参与任何输出判定）
+        playbackActivePrev = playbackGated
+
         // ===== 自适应门槛（v2.3.13）：warmup / 底噪 EMA 更新 =====
         // 更新条件（方案 §2.1）：关门期（未开门）且未在 holdoff；达到/超过当前
         // 门槛的帧不参与（防语音与瞬态抬高基线，基线语义=稳态噪音）
-        val openThreshold = currentOpenThresholdRms()
-        if (adaptive && !isOpen && nowMs >= holdoffUntilMs && rms < openThreshold) {
+        // v2.5.0 §4.1-4：播放期底噪 nf 不更新——回声不是环境底噪，防止播放期把
+        // 门槛自适应抬坏（停播后门槛回落由 nf 跨会话 EMA 自然恢复）
+        // （baseThresholdRms 已前移至播放门控块之前计算，此处直接复用）
+        val openThreshold = if (playbackGated) {
+            // 播放期抬升门槛（§4.1-2）：max(常规门槛, 回声底 × 1.5)。
+            // 回声底未初始化（理论仅首帧前一瞬）时回落常规门槛，行为安全。
+            // 注：此处回声底为本帧 EMA 更新后的值，但 loud 判定与「入场视图」逐帧
+            // 等价：入场达阈 ⇒ EMA 跳过（门槛不变）；入场欠阈 ⇒ 更新后的门槛仍
+            // 高于本帧 rms（floor1 介于 floor0 与 rms 之间，1.5×floor1 或 base
+            // 均 > rms），两视图判定一致
+            val lifted = (playbackFloorRms ?: 0f) * playbackLiftFactor
+            maxOf(baseThresholdRms, lifted)
+        } else {
+            baseThresholdRms
+        }
+        if (adaptive && !playbackGated && !isOpen && nowMs >= holdoffUntilMs && rms < openThreshold) {
             val nf = noiseFloorRms
             if (nf == null) {
                 // warmup：前 N 帧采样，取中位数初始化（中位数抗瞬态污染）
@@ -226,8 +333,10 @@ class ListenGatePolicy(
         // 评审 🟡-1 修复：佐证累计同样只在出 holdoff 后进行——holdoff 内 vadActive
         // 视为回声嫌疑直接清零，杜绝「回声持续跨过 holdoff」用窗内时长凑满 1s
         // 武装放行 → 回声帧被当人声放行（幽灵识别）
+        // v2.5.0 §4.1-3：播放期 VAD 佐证累计清零（音乐人声必然污染 silero，
+        // 该通道是自声被误放行的必经之路之一——通道①禁用）
         if (adaptive && !isOpen) {
-            if (vadActive && nowMs >= holdoffUntilMs) {
+            if (vadActive && !playbackGated && nowMs >= holdoffUntilMs) {
                 vadSpeechStreakMs += frameMs
             } else {
                 vadSpeechStreakMs = 0L
@@ -241,6 +350,12 @@ class ListenGatePolicy(
         }
 
         val loud = rms >= openThreshold
+        // v2.5.0 观测计数（§6.5 SELF_ECHO_GATE_BLOCKED）：播放门控期被抬升门槛
+        // 挡下的「本可计入开门累计」帧（达到常规门槛但未达抬升门槛）。
+        // 纯埋点，不影响任何判定（详见字段注释）
+        if (playbackGated && !isOpen && !loud && rms >= baseThresholdRms) {
+            playbackGateBlockedLoudFrames++
+        }
         if (loud) {
             loudStreak++
             quietGapFrames = 0
@@ -282,8 +397,10 @@ class ListenGatePolicy(
         // 观察放行（佐证降级路径，v2.3.13）：武装后 VAD 在说话的帧直接放行——
         // 能量门槛把真人轻声整句挡住的实证下，silero VAD 持续检出人声 ≥1s 即
         // 可信为真人语音，不再要求 RMS 过门槛。
-        // 预滚已含当前帧（方法入口已入队），直接整体回放，无重复无遗漏
-        if (loudStreak >= openFrames || (observeFallbackArmed && vadActive)) {
+        // v2.5.0 §4.1-3：播放期「armed 不触发观察放行」——即使武装在播放开始前
+        // 已合法获得，播放期也不得经此通道放行（音乐人声污染 silero）
+        val observeReleasePermitted = observeFallbackArmed && vadActive && !playbackGated
+        if (loudStreak >= openFrames || observeReleasePermitted) {
             isOpen = true
             everOpened = true
             if (!loud) {

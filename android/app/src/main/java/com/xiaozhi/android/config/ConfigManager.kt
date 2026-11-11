@@ -85,6 +85,11 @@ class ConfigManager(private val context: Context) {
             "https://music.163.com/song/media/outer/url?id=",
             "网易云音乐外链播放 URL"
         ),
+        MUSIC_LYRIC(
+            stringPreferencesKey("api_music_lyric"),
+            "https://music.163.com/api/song/lyric?",
+            "网易云音乐歌词 API（清唱取词，调用侧追加 id/lv/kv 参数）"
+        ),
         BILIBILI_SEARCH(
             stringPreferencesKey("api_bilibili_search"),
             "https://api.bilibili.com/x/web-interface/search/all/v2?",
@@ -156,6 +161,11 @@ class ConfigManager(private val context: Context) {
         // 会话须重新踩「全零→300ms~1s 检测→降级」的坑，期间音频全零 = 会话开头丢音。
         // 持久化后：曾降级设备每次 start() 直接以 MIC 建源，不再反复踩坑。
         private val KEY_MIC_SOURCE_DEGRADED = booleanPreferencesKey("mic_source_degraded")
+
+        // v2.5.0「手机自声识别控制」设计 §4.5：L3 设置页常开开关
+        //（selfVoiceRecognitionEnabled，默认 false = 默认态：手机自声不识别）
+        private val KEY_SELF_VOICE_RECOGNITION_ENABLED =
+            booleanPreferencesKey("self_voice_recognition_enabled")
 
         // 自定义 API 列表的 JSON 序列化器与缓存
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -430,6 +440,23 @@ class ConfigManager(private val context: Context) {
 
     suspend fun setVadEnabled(enabled: Boolean) {
         context.dataStore.edit { it[KEY_VAD_ENABLED] = enabled }
+    }
+
+    // ==================== 手机自声识别（v2.5.0 设计 §4.5 L3 设置开关） ====================
+
+    /**
+     * 「识别手机声音」设置页常开开关，默认 **false**（= 默认态不变量：手机自身
+     * 发声永不作为用户输入被识别）。开启后等效永久自声识别会话
+     * （selfListenActive = 会话激活 || 设置常开，组合口径见 SelfListenSession）。
+     * MainViewModel 经 [com.xiaozhi.android.viewmodel.MainViewModel.applySpeechSettings]
+     * 热应用，无需重启聆听会话。
+     */
+    suspend fun isSelfVoiceRecognitionEnabled(): Boolean =
+        context.dataStore.data.first()[KEY_SELF_VOICE_RECOGNITION_ENABLED] ?: false
+
+    /** 落盘自声识别常开开关（设置页 Switch 切换时调用） */
+    suspend fun setSelfVoiceRecognitionEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_SELF_VOICE_RECOGNITION_ENABLED] = enabled }
     }
 
     // ==================== 麦克风采集模式（v2.3.13 §2.2 音源开关） ====================

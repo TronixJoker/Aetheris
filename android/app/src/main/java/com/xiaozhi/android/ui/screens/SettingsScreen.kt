@@ -48,6 +48,10 @@ fun SettingsScreen(
     // v2.3.13 §2.2 音源开关：「识别保真」= 强制普通 MIC 原始采集 + 关硬件 AEC/NS
     // + OPUS_AUDIO 编码（默认关 = AUTO，与 v2.3.12 行为一致，方案要求默认值不反转）
     var faithfulMic by remember { mutableStateOf(false) }
+    // v2.5.0 §4.5 L3「识别手机声音」设置页常开开关（默认 false = 默认态不变量：
+    // 手机自身发声永不作为用户输入被识别）。开启 = 等效永久自声识别会话
+    //（L1 播放门控旁路 + 端点守卫旁路 + L2 结果过滤停用，与语音指令会话同口径）
+    var selfVoiceRecognition by remember { mutableStateOf(false) }
 
     val updateManager = remember { UpdateManager(context) }
     val updateState by updateManager.updateState.collectAsStateWithLifecycle()
@@ -76,6 +80,8 @@ fun SettingsScreen(
         vadEnabled = configManager.isVadEnabled()
         // suspend 读取同时刷新 companion 缓存（AudioRecorder.start 同步消费同源值）
         faithfulMic = configManager.getMicSourceMode() == ConfigManager.MicSourceMode.FAITHFUL
+        // v2.5.0 §4.5：L3 自声识别常开开关（默认 false）
+        selfVoiceRecognition = configManager.isSelfVoiceRecognitionEnabled()
     }
 
     /** 语音设置改动即保存并热应用 */
@@ -89,6 +95,9 @@ fun SettingsScreen(
                 if (faithfulMic) ConfigManager.MicSourceMode.FAITHFUL
                 else ConfigManager.MicSourceMode.AUTO
             )
+            // v2.5.0 §4.5：自声识别常开开关入库；applySpeechSettings 热应用
+            //（组合位 selfListenActive = 会话激活 || 常开，无需重启聆听会话）
+            configManager.setSelfVoiceRecognitionEnabled(selfVoiceRecognition)
             viewModel.applySpeechSettings()
         }
     }
@@ -445,6 +454,37 @@ fun SettingsScreen(
                             checked = faithfulMic,
                             onCheckedChange = {
                                 faithfulMic = it
+                                saveSpeechSettings()
+                            }
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    // v2.5.0 §4.5 L3「识别手机声音」常开开关（默认关 = 默认态）。
+                    // 开启后手机自身发出的声音（音乐/播报）也会作为输入被识别，
+                    // 适合「现在放的是什么歌」类交互；平时保持关闭可防止 AI 把
+                    // 自己的播报/音乐当成用户说话。也可在聆听中用语音指令临时
+                    // 进入（「听一下手机」约 20 秒，无需改此开关）。
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("识别手机的声音", fontSize = 14.sp)
+                            Text(
+                                "开启后手机播放的音乐和播报也会被当作输入识别" +
+                                    "（如询问正在播放的歌）。平时建议关闭，也可直接说" +
+                                    "「听一下手机」临时开启约20秒",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = selfVoiceRecognition,
+                            onCheckedChange = {
+                                selfVoiceRecognition = it
                                 saveSpeechSettings()
                             }
                         )

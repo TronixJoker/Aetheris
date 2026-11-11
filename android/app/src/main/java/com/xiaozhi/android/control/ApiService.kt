@@ -806,6 +806,66 @@ class ApiService {
             }
         }
     }
+
+    // ==================== 清唱取词（「用自己的声音唱歌」v2.4.0，方案 §6.2-3） ====================
+    // 仅供 sing_song 点名模式使用：搜歌 → 按歌曲 id 抓 LRC 歌词原文。
+    // 失败一律返回 null / 空（不抛异常），由 MainViewModel 的 4s 预算 + 即兴兜底链保证总时长有界。
+
+    /**
+     * 网易云搜索取首个匹配歌曲的结构化信息（id/name/artist，不构造播放 URL）。
+     * 复用 [searchMusicNetease] 的 MUSIC_SEARCH 接口与正则解析口径（id/name/artistName），
+     * 并补充 artists[0].name 兜底——部分响应变体无 artistName 顶层字段。
+     * @return 搜索 miss / 网络失败返回 null
+     */
+    suspend fun searchNeteaseSong(query: String): NeteaseSong? {
+        return withContext(Dispatchers.IO) {
+            try {
+                if (query.isBlank()) return@withContext null
+                val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.MUSIC_SEARCH)}" +
+                    "s=${URLEncoder.encode(query, "UTF-8")}" +
+                    "&type=1&limit=1&offset=0"
+                val body = httpGet(url, mapOf("Referer" to "https://music.163.com"))
+                if (body.isBlank()) return@withContext null
+
+                // 与 searchMusicNetease 相同口径：首个 id 即歌曲 id，首个 name 即歌名
+                val idMatch = Regex(""""id"\s*:\s*(\d+)""").find(body) ?: return@withContext null
+                val nameMatch = Regex(""""name"\s*:\s*"((?:[^"\\]|\\.)*)"""").find(body)
+                // 顶层 artistName 优先；缺省时兜底取 artists 数组首项的 name
+                val artistMatch = Regex(""""artistName"\s*:\s*"([^"]+)"""").find(body)
+                    ?: Regex(""""artists"\s*:\s*\[\s*\{[^{}]*?"name"\s*:\s*"([^"]+)"""").find(body)
+
+                NeteaseSong(
+                    id = idMatch.groupValues[1].toLong(),
+                    name = nameMatch?.groupValues?.get(1)?.replace("\\\"", "\"") ?: query,
+                    artist = artistMatch?.groupValues?.get(1) ?: "未知歌手"
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "searchNeteaseSong failed: ${e.message}")
+                null
+            }
+        }
+    }
+
+    /**
+     * 按歌曲 id 抓取网易云 LRC 歌词原文（接口走 [ConfigManager.ApiKey.MUSIC_LYRIC] 可配置地址）。
+     * 请求 lv=1（原词）+ kv=1（逐字），响应 JSON 的 nolyric/lrc.lyric 判定下沉
+     * [LyricKit.extractLrcFromNeteaseJson]（纯函数可单测）。
+     * @return 纯音乐 / 无词 / 网络失败 / 结构异常返回 null
+     */
+    suspend fun fetchLyrics(songId: Long): String? {
+        return withContext(Dispatchers.IO) {
+            try {
+                val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.MUSIC_LYRIC)}" +
+                    "id=$songId&lv=1&kv=1"
+                val body = httpGet(url, mapOf("Referer" to "https://music.163.com"))
+                if (body.isBlank()) return@withContext null
+                LyricKit.extractLrcFromNeteaseJson(body)
+            } catch (e: Exception) {
+                Log.e(TAG, "fetchLyrics failed: ${e.message}")
+                null
+            }
+        }
+    }
 }
 
 /**
@@ -818,4 +878,14 @@ data class MusicInfo(
     val artist: String,
     val playUrl: String,
     val headers: Map<String, String> = emptyMap()
+)
+
+/**
+ * 网易云歌曲结构化信息（清唱取词专用，方案 §6.2-3）。
+ * 只含「搜到是哪首歌」，不含播放 URL——清唱不播原曲，播放链路仍归 play_music/MusicInfo。
+ */
+data class NeteaseSong(
+    val id: Long,
+    val name: String,
+    val artist: String
 )
