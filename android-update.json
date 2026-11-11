@@ -1,9 +1,9 @@
 {
- "versionCode": 126,
- "versionName": "2.3.13.3",
- "downloadUrl": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.3.13.3-arm64.apk",
- "downloadUrlArm32": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.3.13.3-arm32.apk",
- "sha256": "aaf793d07fba1645470eeaa7589e90708fdef520c5f39ea75ce1918638e2d2e2",
- "sha256Arm32": "355bcc5d3338228af3778030def6ba36a9aa01af5f6f458ebc310d270a83ec1e",
- "changelog": "v2.3.13.3 更新\n\n【本次修复：语音打断与识别（重点）】\n- 修复「AI 播报时无法打断说话」：打断判定时长门槛放宽（480→360ms）、播报开场豁免窗缩短（1.5→1 秒）——正常音量插话「等一下」「别说了」现在可以及时打断；音量门槛与防抖机制不变，误打断治理不回退\n- 修复「说一句话只识别后半句 / 丢结尾几个字」：说完话的停顿判定回调（静音线 0.8→1.0 秒）+ 停顿自愈上限恢复——说话中间有停顿（0.8~1.2 秒）不再被提前切断，说完到出结果约 1.2~1.3 秒，整体仍快于旧版\n- 修复部分机型「每次开口前 1~2 个字丢失」：麦克风音源自动降级结果现在会记住（此前每次新一轮对话都要重新检测，开头一段无音频）\n- 新增回声熔断保护：个别机型麦克风降级后播报回声变响，若出现「AI 被自己的声音反复打断」将自动止损（至多 2 次后抬高打断门槛），并有日志留档\n\n【继续保留】\n- v2.3.13 全部功能：语音识别提速、音量门槛自适应、识别保真开关、冷启动自动聆听、麦克风自愈等\n- v2.3.13.2 机器人形象恢复\n- 聆听态悬挂治理、断线重连治理、噪音回声治理等 v2.3.7 以来全部修复\n\n【更新提醒】\n- 落后 3 个版本及以上：启动必弹更新提醒（同一次运行只弹一次）\n- 遇到新版已修复的问题：立即弹出更新建议（同一运行至多一次）\n\n如果 APP 内更新下载失败，请用手机浏览器打开对应直链下载安装：\narm64（多数手机）: https://gh-proxy.com/https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.3.13.3-arm64.apk\narm32（老设备）: https://gh-proxy.com/https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.3.13.3-arm32.apk"
+ "versionCode": 127,
+ "versionName": "2.5.0",
+ "downloadUrl": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.0-arm64.apk",
+ "downloadUrlArm32": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.0-arm32.apk",
+ "sha256": "3b3a6f111fffcad4f47d09bb6c10ca44266d6b6f8b21eb396287d78d46eb47dd",
+ "sha256Arm32": "2e8eddfae3d75932e253f55e65bfab9b8ae74c25be9d98c0c50c2ffd284de6b7",
+ "changelog": "v2.5.0 更新\n\n【新增功能一：用自己的声音唱歌】\n- 对小智说「你亲自唱一首晴天」「用你的声音唱」「清唱一首」等，它会用真声清唱：自动搜索并提取歌词、选取精彩片段逐句演唱、放慢节奏并自然停顿，开场还会报歌名和歌手\n- 唱歌前会自动停止正在播放的音乐，两个指令互不冲突；找不到歌词时会大方告知，并即兴演绎或原创一小段\n- 想听原曲仍然是「播放音乐」不变\n\n【新增功能二：识别手机的声音（自声识别控制）】\n- 设置页新增「识别手机的声音」开关（默认关闭）：开启后手机自己播放的音乐和播报也会被当作输入听懂——可以直接问「现在放的是什么歌」、说「大点声」等控制播放\n- 也可以不开开关，直接对它说「听一下手机」临时开启约 20 秒，说完自动恢复\n- 三层防线确保平时不受干扰：播放期间大幅抬高唤醒门槛、AI 自己说的话自动过滤、显式会话窗口限时生效——不会误唤醒、不会把自己的播报当成你在说话\n\n【继续保留】\n- v2.3.13.x 全部功能与修复：语音打断与识别修复、机器人形象恢复、聆听态悬挂治理、断线重连治理、麦克风自愈等\n- 应用内更新提醒机制不变\n\n【更新提醒】\n- 落后 3 个版本及以上：启动必弹更新提醒（同一次运行只弹一次）\n- 遇到新版已修复的问题：立即弹出更新建议（同一运行至多一次）\n\n如果 APP 内更新下载失败，请用手机浏览器打开对应直链下载安装：\narm64（多数手机）: https://gh-proxy.com/https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.0-arm64.apk\narm32（老设备）: https://gh-proxy.com/https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.0-arm32.apk"
 }
