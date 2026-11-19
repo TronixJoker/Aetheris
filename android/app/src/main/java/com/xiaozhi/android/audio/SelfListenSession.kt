@@ -131,5 +131,26 @@ class SelfListenSession(
          */
         fun composeSelfListenActive(sessionActive: Boolean, settingEnabled: Boolean): Boolean =
             sessionActive || settingEnabled
+
+        /**
+         * hotfix v2.5.1（RCA-1 场景护栏，SRE v4 §RCA-1/§7.1-a）：「应旁路」口径收窄。
+         * 旧口径（[composeSelfListenActive]）把常开位放大为「等效永久会话」——L1 播放
+         * 门控/伪端点守卫/L2 三防线整体旁路，TTS 尾音/清唱回声全量上传，是自问自答
+         * 循环的直接制造机（判定成立·设计缺陷）。
+         *
+         * 新裁决：限时会话（20s 短窗显式授权，§2.3 定性的安全形态）保持旧语义；
+         * 常开位仅在「音乐发声期（无 TTS 出声）」旁路——常开诉求是「问在放什么歌」，
+         * 音乐上传有用户价值；TTS/清唱播放期（含与音乐叠加）回声=TTS 自身输出、
+         * 无识别价值，一律保留 L1 门控与伪端点守卫。
+         * 无播放期不旁路：行为与旧版等价（门控/守卫本就以 phoneAudioActive 为前置，
+         * L2 参照窗也只在播放期有料——不旁路仅更安全）。
+         */
+        fun composeSelfListenBypass(
+            sessionActive: Boolean,
+            settingEnabled: Boolean,
+            ttsPlaybackActive: Boolean,
+            musicPlaybackActive: Boolean,
+        ): Boolean =
+            sessionActive || (settingEnabled && musicPlaybackActive && !ttsPlaybackActive)
     }
 }

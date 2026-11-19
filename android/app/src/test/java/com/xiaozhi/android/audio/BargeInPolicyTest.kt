@@ -517,9 +517,11 @@ class BargeInPolicyTest {
     }
 
     @Test
-    fun `AEC态guard全逻辑不激活 - E1800恒定不触发且状态零`() {
-        // §3.4 ⑩：micDegraded=false（AEC 正常态）时 echoGuard 全逻辑不激活——
-        // qFlat 窗不收、strike 不计、熔断门槛不生效；E=1800 < 2000（AEC 门槛）不触发
+    fun `AEC态E1800不触发 - qFlat照收strike为零熔断不激活`() {
+        // §3.4 ⑩（hotfix v2.5.1 RCA-2 口径更新）：micDegraded=false（AEC 正常态）
+        // 熔断器不激活——strike 不计、TRIP 不触发；qFlat 窗两态统一收帧
+        // （AEC 态自适应门槛 max(2000, 1.3×echoMean) 的数据源，hotfix v2.5.1 起
+        // 原"仅降级态收帧"废除）。E=1800 < max(2000, 1.3×1800=2340) 不触发
         val p = newPolicy()
         p.onTtsStart(0L)
         var t = 0L
@@ -528,8 +530,8 @@ class BargeInPolicyTest {
             if (p.process(t, 1800f, playbackActive = true, micDegraded = false)) triggered = true
             t += FRAME_MS
         }
-        assertFalse("AEC 态 1800 < 2000 不触发", triggered)
-        assertEquals("AEC 态 qFlat 窗不收", 0, p.echoRingCount)
+        assertFalse("AEC 态 1800 < max(2000, 1.3×回声均值) 不触发", triggered)
+        assertEquals("AEC 态 qFlat 窗两态统一收（v2.5.1 RCA-2）", 100, p.echoRingCount)
         assertEquals(0, p.guardStrike)
         assertFalse(p.isTripped)
     }

@@ -73,11 +73,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val SING_LYRIC_FETCH_BUDGET_MS = 4_000L
         // R2 误路由观测窗：sing_song 触发后该窗口内 play_music 跟进 → SING_OVERLAP_SUSPECT
         private const val SING_OVERLAP_WINDOW_MS = 60_000L
+        // 清唱播放守卫窗（hotfix v2.5.1，RCA-2 §7.2-3）：sing_song 触发后该窗口内的
+        // TTS 出声按「清唱」裁决（打断门槛整体 ×1.5）。逐句演唱一首歌约 3~4min，
+        // 5min 覆盖全曲；真人接管（stt 文本到达 / play_music 触发）提前收窗，见字段注释
+        private const val SING_SONG_GUARD_WINDOW_MS = 5 * 60_000L
 
         // ==================== 手机自声识别控制（v2.5.0 设计附录） ====================
         // L2 TTS 尾句参照保留窗：播报出声结束后尾句文本仍作为 L2 匹配参照的时长
         //（兜 AEC 失效机型的长混响尾音，§6-R7）
         private const val TTS_TAIL_KEEP_MS = 3_000L
+        // 伪端点守卫时间窗（hotfix v2.5.1 RCA-3-4，评审 🔴-1 修复）：收尾时刻距最后
+        // 「开门态」时刻超过该窗且播放中 → 判为伪端点吞收尾。取值依据：真句收尾
+        // （VAD 1.2s 静音切段）时门已 hangover 800ms 自然关、距最后开门态 ~0.4s，
+        // 2s 窗给真句收尾 5 倍余量零误吞（约束③）；音乐持续污染场景距最后开门态
+        // 随时间任意拉长 → 超 2s 即吞。接线 ListenGatePolicy.wasGateOpenWithinMs
+        private const val PSEUDO_ENDPOINT_GUARD_WINDOW_MS = 2_000L
         // L3 限时会话时长（§4.5，超时自动恢复默认态）
         private const val SELF_LISTEN_TIMEOUT_MS = 20_000L
         // L3 会话心跳节拍（设计 §4.5「200ms UI 心跳」等价实现：会话期本地 ticker，
@@ -130,6 +140,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // handleMcpMessage 实际运行于主线程，本字段读写均在主线程、无竞态；
     // @Volatile 保留仅为 WS 分发线程模型未来变化时的防御性兜底（当前无害）。
     @Volatile private var lastSingTriggerAtMs = 0L
+
+    /**
+     * 清唱播放守卫窗截止时刻（hotfix v2.5.1，RCA-2 §7.2-3；elapsedRealtime 基准；
+     * 0=未武装）：sing_song 触发时武装为 now + [SING_SONG_GUARD_WINDOW_MS]。
+     * 用途：[isSingSongPlaybackActive] 判定「当前 TTS 出声是否清唱」→ 传
+     * BargeInPolicy.singSongActive（清唱期打断门槛整体 ×1.5，AEC 态 3000/降级态 2250）。
+     * 收窗三路：① 任何成功识别的用户文本到达（真人接管对话，防误抬后续播报门槛）；
+     * ② play_music 触发（D3 互斥，播放源切回原曲）；③ 窗口自然过期兜底。
+     * 线程模型：写=主线程（sing_song/stt/play_music 分支），读=录音帧循环
+     * （@Volatile 直读，与 ttsPlaybackActive 同口径）；最坏陈旧一帧（20ms），
+     * 对门槛语义无影响。
+     */
+    @Volatile private var singSongGuardUntilMs = 0L
 
     // ==================== 手机自声识别控制（v2.5.0 设计 §4.0/§4.2/§4.5） ====================
 
@@ -444,11 +467,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val vadActive = speechEndDetector?.isVadSpeechActive() ?: false
                             // v2.5.0 §4.6-3 播放感知门控接线：手机发声中（强/弱先验
                             // 聚合）传 playbackActive，L1 在播放期抬升开门门槛/禁 VAD
-                            // 佐证；L3 自声会话（或设置常开）传 selfListenActive，
-                            // 策略内部旁路全部播放门控（§4.5 语义）。非播放期两参
-                            // 均为 false → 与 v2.3.13 逐字节等价（黄金对照门禁）
+                            // 佐证；hotfix v2.5.1（RCA-1，SRE v4 §7.1-a）：旁路口径由
+                            // [SelfListenSession.composeSelfListenBypass] 场景裁决——
+                            // 限时会话照旧；常开位仅「音乐发声期且无 TTS」旁路，
+                            // TTS/清唱播放期保留抬升门控（旧语义「常开=等效永久会话」
+                            // 整体旁路已废弃，见 isSelfListenBypassed 注释）。非播放期
+                            // 两参均为 false → 与 v2.3.13 逐字节等价（黄金对照门禁）
                             val playbackActive = isPhoneAudioActive()
-                            val selfListenActive = isSelfListenActive()
+                            val selfListenActive = isSelfListenBypassed()
                             for (frame in listenGate.process(
                                     nowMs, rms, pcm, vadActive,
                                     playbackActive = playbackActive,
@@ -466,21 +492,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // 播放中叠加回声余量）才允许自动打断，环境噪音与 TTS 回声不再中断输出
                         val nowMs = SystemClock.elapsedRealtime()
                         val rms = BargeInPolicy.rmsOf(pcm)
+                        // hotfix v2.5.1（RCA-2，SRE v4 §7.2-1）：打断判定接聚合先验——
+                        // 旧实现只喂 ttsPlaybackActive，外部/应用内音乐播放期被按
+                        // 「无回声」处理（与 L1 门的聚合口径割裂，报告 §RCA-5）；
+                        // 新实现音乐期同样带回声余量。isMusicActiveLimited 为 200ms
+                        // 限频弱先验，帧循环直查安全（同 L1 接线 §4.0 口径）
+                        val playbackActive = isPhoneAudioActive()
                         vadDebugCounter++
                         if (vadDebugCounter >= 75) {
                             vadDebugCounter = 0
                             // hotfix 125.1（§1.2 观测最小集）：观测行补降级态 src 标记，
-                            // 供真机门禁②③按日志归因（rms/baseline/src 三元组留档）
-                            Log.d(TAG, "Barge-in 观测: rms=$rms baseline=${bargeInPolicy.baseline} playing=$ttsPlaybackActive src=${if (audioRecorder.isEchoUnguarded()) "MIC(降级/保真)" else "VC(AEC)"}")
+                            // 供真机门禁②③按日志归因（rms/baseline/src 三元组留档）；
+                            // hotfix v2.5.1：补 phoneAudio 聚合先验值（归因音乐期误打断）
+                            Log.d(TAG, "Barge-in 观测: rms=$rms baseline=${bargeInPolicy.baseline} playing=$ttsPlaybackActive phoneAudio=$playbackActive singSong=${isSingSongPlaybackActive(nowMs)} src=${if (audioRecorder.isEchoUnguarded()) "MIC(降级/保真)" else "VC(AEC)"}")
                         }
                         // hotfix 125.1（§1.2 接线，Rev 2）：透传「无硬件回声抑制」状态——
                         // 音源降级态（P1-A 粘性 MIC）/FAITHFUL 模式时打断门槛差异化
                         // （degradedEchoAbsoluteFactor=1.5）并激活 echoGuard 熔断器；
                         // AEC 正常态 micDegraded=false，打断参数零变化（误打断治理
                         // 不回退）。每帧两次 @Volatile 读（纳秒级），无锁无状态。
+                        // hotfix v2.5.1（RCA-2 §7.2-1/§7.2-3）：
+                        //  - playbackActive 改传聚合先验 [isPhoneAudioActive]（勿因
+                        //    默认参数兼容漏接——旧位置参数 ttsPlaybackActive 已废弃）；
+                        //  - singSongActive 接清唱播放守卫（[isSingSongPlaybackActive]），
+                        //    清唱期打断门槛整体 ×1.5（AEC 3000/降级 2250）。
                         if (bargeInPolicy.process(
-                                nowMs, rms, ttsPlaybackActive,
-                                micDegraded = audioRecorder.isEchoUnguarded()
+                                nowMs, rms, playbackActive,
+                                micDegraded = audioRecorder.isEchoUnguarded(),
+                                singSongActive = isSingSongPlaybackActive(nowMs)
                             )
                         ) {
                             // echoGuard TRIP 观测行（§1.2 观测最小集）：熔断发生时
@@ -783,9 +822,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // WAITING_RESULT 等服务端后续消息（能力边界：listen stop 已
                         // 上报，stt→LLM→tts 是服务端内部流程，客户端拦不住 AI 应答，
                         // 仅防本地命令误执行 + UI 污染 + 漏放观测，§6-R4）。
-                        // selfListenActive（L3 会话/常开）时过滤器内部直通放行。
+                        // selfListenActive（旁路口径）时过滤器内部直通放行。
+                        // hotfix v2.5.1（RCA-1，SRE v4 §7.1-a）：直通口径换场景护栏
+                        // 裁决 [isSelfListenBypassed]——常开+TTS/清唱播放期不再直通，
+                        // L2 恢复「播报/清唱尾句回声」匹配（安全网复位）；常开+音乐
+                        // 发声期直通保持（歌词识别是常开诉求本身）。
                         val echoVerdict = selfEchoSttFilter.isSelfEcho(
-                            text, buildPlaybackEchoContext(), isSelfListenActive()
+                            text, buildPlaybackEchoContext(), isSelfListenBypassed()
                         )
                         if (echoVerdict.isSelfEcho) {
                             // 埋点口径（§6.5）：sim=综合相似度（三判据最大值），
@@ -797,6 +840,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // 评审 🔴-1 修复：任一次成功识别都打断「连续空识别」计数——
                         // 否则 streak 退化为进程累计，正常用户第 2 次空识别起每次都弹升级建议
                         emptySttStreak = 0
+                        // hotfix v2.5.1（RCA-2 §7.2-3）：真人文本到达=用户接管对话，
+                        // 提前收清唱守卫窗（防误抬后续播报的打断门槛，见字段注释）
+                        singSongGuardUntilMs = 0L
                         // （原「声纹标注说话人前缀」已随人物识别功能移除）
                         addLog("用户: $text")
                         // 收到识别结果后切到 THINKING：停止"聆听中"粒子，
@@ -817,7 +863,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // 升级建议；③400ms 录音自愈重启在音乐里反复触发造成音频断流
                         // （与 §4.4-3 的 66s 无感滚动目标冲突）。只留埋点观测：
                         // SELF_ECHO_EMPTY_STT 的分布 = L1 漏放后「空转写」占比。
-                        if (isPhoneAudioActive() && !isSelfListenActive()) {
+                        // hotfix v2.5.1（RCA-1，SRE v4 §7.1-a）：抑制口径换场景护栏
+                        // 裁决——常开+TTS/清唱播放期的空 stt 一并抑制（漏放回声的
+                        // 空转写不再弹「未识别到内容」、不触发录音自愈重启）
+                        if (isPhoneAudioActive() && !isSelfListenBypassed()) {
                             Log.i(TAG, "SELF_ECHO_EMPTY_STT")
                             return
                         }
@@ -1136,6 +1185,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                         // R2 误路由观测锚点：记录触发时刻，play_music 分支 60s 内再触发即打 SING_OVERLAP_SUSPECT
                         lastSingTriggerAtMs = SystemClock.elapsedRealtime()
+                        // hotfix v2.5.1（RCA-2 §7.2-3）：武装清唱播放守卫窗——窗口内的
+                        // TTS 出声按清唱裁决（打断门槛整体 ×1.5，收窗三路见字段注释）
+                        singSongGuardUntilMs = lastSingTriggerAtMs + SING_SONG_GUARD_WINDOW_MS
 
                         if (singQuery.isEmpty()) {
                             // 未点名（default）模式：即兴指令直接经工具结果下发（§3.2-1：
@@ -1173,6 +1225,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ) {
                             Log.i(TAG, "SING_OVERLAP_SUSPECT=true")
                         }
+                        // hotfix v2.5.1（RCA-2 §7.2-3）：play_music 触发=D3 互斥生效、
+                        // 播放源切回原曲，提前收清唱守卫窗（防误抬后续播报的打断门槛）
+                        singSongGuardUntilMs = 0L
                         val musicQuery = arguments["query"] ?: arguments["song"] ?: arguments["name"] ?: ""
                         if (musicQuery.isNotBlank()) {
                             // 🔴-1（评审）：launch 前记录本播放请求时刻——搜索期间用户改口清唱
@@ -1999,27 +2054,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 门槛）认为用户说了一句话，但本次聆听从未开过上传门 → 整句语音大概率被
         // 门槛挡下、服务端一个字都没收到（轻声/远场漏判路径，用户"说了话无反应"）。
         // 输出 B5 风格诊断快照，让该漏判在真机数据中可见（门限是否需要继续调整，
-        // 以这里的观测分布为准）
+        // 以这里的观测分布为准）。
+        // hotfix v2.5.1（评审 🔴-1 修复注意①）：本观测段口径保持不变（仅 !everOpened
+        // 触发，GATE_NEVER_OPENED 快照+提示）；伪端点守卫自本段抬出独立判定（见下）。
         if (!listenGate.everOpened) {
             Log.w(TAG, "ListenGate 漏判观测: 本地VAD判定说完(${durationMs}ms)但上传门从未打开，本次语音未上传服务端")
             dumpMicDiagnostics("GATE_NEVER_OPENED")
-            // ===== v2.5.0 §4.4-1 播放期伪端点守卫（自声主导的假"说完"） =====
-            // 播放中（TTS尾音/音乐）+ 上传门从未开 + 非L3会话 → 这句"说完"的声源
-            // 大概率是手机自己（VAD 只判人声特征，音乐人声必污染）——收尾上报
-            // listen stop 只会换来一次空 stt 的无谓往返。吞掉收尾：取消在途收尾
-            // 任务、reset 端点协调器（世代归零，下一段从头计时）继续等真人开门。
-            // 兜底：60s 聆听看门狗强制收尾 → 空 stt 走 §4.4-2 三抑制 → ~66s 无感
-            // 滚动一轮（设计 §4.4-3，看门狗零改动复用）。
-            // everOpened=true（本会话真人开过门）则不吞——收尾正常（约束③）。
-            if (isPhoneAudioActive() && !isSelfListenActive()) {
+        }
+
+        // ===== v2.5.0 §4.4-1 播放期伪端点守卫（自声主导的假"说完"） =====
+        // hotfix v2.5.1（RCA-3-4，评审 🔴-1）：守卫自 !everOpened 观测段抬出，升级为
+        // 时间窗语义——吞伪端点条件 = 播放中（[isPhoneAudioActive]）+ 非旁路
+        // （[isSelfListenBypassed]，RCA-1 场景护栏）+ 收尾时刻不在「最后开门态」
+        // [PSEUDO_ENDPOINT_GUARD_WINDOW_MS] 时间窗内（ListenGatePolicy
+        // .wasGateOpenWithinMs）。三分支覆盖：
+        //  - 从未开门（everOpened=false，lastGateOpenMomentMs=0）→ 窗判定恒 false
+        //    → 照旧吞（v2.5.0 原口径行为不变）；
+        //  - 开过门但距最后开门态 >2s（真句收尾通常 <1s；报告 §3.2 证据二场景：
+        //    真人开门一次 → 音乐继续污染 VAD → 伪端点劫持应答）→ 同样吞（本次
+        //    修复核心——旧实现 everOpened=true 对整个会话豁免守卫，音乐继续污染
+        //    VAD 的伪端点漏吞）；
+        //  - 窗内收尾（真句 <2s）→ 放行正常收尾（约束③：真人语句不被吞）。
+        // hotfix v2.5.1（RCA-1，SRE v4 §7.1-a）：豁免口径换场景护栏裁决
+        // [isSelfListenBypassed]——常开+TTS/清唱播放期不再豁免守卫
+        // （伪端点照吞）；常开+音乐发声期豁免保持（音乐上传是常开诉求
+        // 本身）；限时会话豁免照旧（安全形态）。
+        // 线程模型（评审 🔴-1 修复注意②）：本方法在 VAD 工作线程直调，
+        // lastGateOpenMomentMs 由录音帧循环线程写——ListenGatePolicy 侧已补
+        // @Volatile（防 32 位 ART Long 撕裂 + 可见性）；nowMs 用
+        // SystemClock.elapsedRealtime() 与帧循环（listenGate.process 注入时钟）
+        // 同钟，避免与可回拨的 System.currentTimeMillis 混钟导致窗口误判。
+        val gateGuardNowMs = SystemClock.elapsedRealtime()
+        if (isPhoneAudioActive() && !isSelfListenBypassed() &&
+            !listenGate.wasGateOpenWithinMs(PSEUDO_ENDPOINT_GUARD_WINDOW_MS, gateGuardNowMs)
+        ) {
+            if (!listenGate.everOpened) {
                 Log.i(TAG, "SELF_ECHO_ENDPOINT_SWALLOWED{duration_ms=$durationMs}")
                 // 用户文案复用本漏判观测位：播放期成因大概率是「被音乐盖住」（回声底
                 // 抬升门槛挡下），给出可行动指引而非泛泛的"音量偏轻"
                 addLog("🎵 音乐播放中，你的声音被音乐盖住未能识别（可暂停音乐或大声一点）")
-                pendingEndpointJob?.cancel()
-                endpointCoordinator.reset()
-                return
+            } else {
+                // 独立埋点（评审 🔴-1 修复注意①）：「开过门但超窗」吞支路与「从未
+                // 开门」吞支路分开计数——真机观测分别归因「门槛挡下整句」与「开门
+                // 后音乐继续污染 VAD」两类伪端点（GATE_NEVER_OPENED 观测段口径不变）
+                Log.i(TAG, "SELF_ECHO_ENDPOINT_SWALLOWED_STALE=1{duration_ms=$durationMs}")
+                addLog("🎵 音乐播放中，你的声音被音乐盖住未能识别（可暂停音乐或大声一点）")
             }
+            // 吞收尾公共动作：上报 listen stop 只会换来一次空 stt 的无谓往返。
+            // 取消在途收尾任务、reset 端点协调器（世代归零，下一段从头计时）继续等
+            // 真人开门。兜底：60s 聆听看门狗强制收尾 → 空 stt 走 §4.4-2 三抑制 →
+            // ~66s 无感滚动一轮（设计 §4.4-3，看门狗零改动复用）。
+            pendingEndpointJob?.cancel()
+            endpointCoordinator.reset()
+            return
+        }
+
+        if (!listenGate.everOpened) {
             // v2.3.10：用户可见提示——整句被上传门槛挡下、服务端一个字都没收到，
             // 后续必然「未识别到内容」。明确告知原因（而不是让用户面对无解释的
             // "识别不出"），上传门槛治理本身保持不变（守噪音治理成果）
@@ -2152,10 +2242,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 vadAutoStopEnabled = configManager.isVadEnabled()
                 // ===== v2.5.0 §4.5-2 L3 设置常开开关热应用（无需重启聆听） =====
-                // 组合口径 isSelfListenActive = 会话激活 || 设置常开：开关位即时生效，
-                // 常开语义=「等效永久自声识别会话」（L1 旁路/端点守卫旁路/L2 停用）。
-                // 埋点：常开位开→关时按 setting_toggle→setting_off 口径出一条
-                // SELF_LISTEN_SESSION（duration=常开持续时长，§4.5 状态机）
+                // hotfix v2.5.1（RCA-1 场景护栏，SRE v4 §7.1-a）口径更新：
+                // 开关位即时生效；常开语义不再是「等效永久自声识别会话」（旧三防线
+                // 整体旁路已废弃——L1 旁路/端点守卫旁路/L2 停用是自问自答循环根因），
+                // 改由 [SelfListenSession.composeSelfListenBypass] 场景裁决：
+                // 仅「音乐发声期（无 TTS 出声）」旁路，TTS/清唱播放期保留
+                // L1 门控与伪端点守卫。埋点：常开位开→关时按
+                // setting_toggle→setting_off 口径出一条 SELF_LISTEN_SESSION
+                // （duration=常开持续时长，§4.5 状态机）
                 val newSelfListen = configManager.isSelfVoiceRecognitionEnabled()
                 if (newSelfListen != selfListenSettingEnabled) {
                     val now = SystemClock.elapsedRealtime()
@@ -2421,11 +2515,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * L3 显式自声识别组合态（§4.5-2）：`限时会话激活 || 设置常开`——
-     * 两个入口共享同一位（[SelfListenSession.composeSelfListenActive] 单测固定该口径）。
+     * hotfix v2.5.1（RCA-1 场景护栏，SRE v4 §RCA-1/§7.1-a）：自声识别「应旁路」组合态。
+     * 旧口径（会话||常开，[SelfListenSession.composeSelfListenActive]）把常开位放大为
+     * 「等效永久自声识别会话」——L1 门控/伪端点守卫/L2 三防线整体旁路（RCA-1，判定
+     * 成立·设计缺陷）。新口径由 [SelfListenSession.composeSelfListenBypass] 裁决
+     * （纯函数单测固定）：限时会话照旧；常开位仅「音乐发声期（无 TTS）」旁路。
+     *
+     * 消费点四处（原 isSelfListenActive 消费点全量换用）：L1 门控 selfListenActive
+     * 传参（pcmData.collect）/伪端点守卫（onLocalSpeechEnd）/L2 直通（stt 分支）/
+     * 播放期空 stt 三抑制（SELF_ECHO_EMPTY_STT）。
+     * 线程模型：录音帧循环/VAD 工作线程/主线程三方调用——各字段为 StateFlow 只读
+     * 或 @Volatile（ttsPlaybackActive/selfListenSettingEnabled），musicPlayer.playState
+     * 为 StateFlow .value，同 [isPhoneAudioActive] 无锁口径。
      */
-    private fun isSelfListenActive(): Boolean =
-        SelfListenSession.composeSelfListenActive(selfListenSession.isActive, selfListenSettingEnabled)
+    private fun isSelfListenBypassed(): Boolean =
+        SelfListenSession.composeSelfListenBypass(
+            sessionActive = selfListenSession.isActive,
+            settingEnabled = selfListenSettingEnabled,
+            ttsPlaybackActive = ttsPlaybackActive,
+            musicPlaybackActive = isMusicOnlyPlaybackActive(),
+        )
+
+    /**
+     * 音乐发声期判据（RCA-1 场景护栏的「音乐」侧，无 TTS 强先验）：
+     * 应用内音乐 PLAYING/LOADING（强先验）或外部音乐 isMusicActive（弱先验限频）。
+     * TTS 出声态不并入——由 [isSelfListenBypassed] 的 ttsPlaybackActive 分支单独
+     * 裁决（TTS 期一律不旁路，含与音乐叠加的场景）。
+     */
+    private fun isMusicOnlyPlaybackActive(): Boolean {
+        val musicState = musicPlayer.playState.value
+        return musicState == MusicPlayerManager.PlayState.PLAYING ||
+            musicState == MusicPlayerManager.PlayState.LOADING ||
+            isMusicActiveLimited()
+    }
+
+    /**
+     * 当前 TTS 出声是否清唱（sing_song）播放期（hotfix v2.5.1，RCA-2 §7.2-3）：
+     * TTS 出声中 && 清唱守卫窗未过期（[singSongGuardUntilMs]）。供
+     * BargeInPolicy.singSongActive——清唱期打断门槛整体 ×1.5
+     * （[BargeInPolicy.singSongEchoFactor]）。
+     * @param nowMs 调用方单调时钟（elapsedRealtime 基准，录音帧循环传入）
+     */
+    private fun isSingSongPlaybackActive(nowMs: Long): Boolean =
+        ttsPlaybackActive && nowMs < singSongGuardUntilMs
 
     /**
      * 组装 L2 回声匹配上下文（§4.3 供给三源，stt 每次到达时逐次现算）：
@@ -2458,7 +2590,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * 进入 L3 限时会话（§4.5-1 语音指令入口）：enter + 用户提示 + 起会话期 ticker。
-     * 会话语义：L1 门控旁路 + 端点守卫旁路 + L2 停用（三处消费 [isSelfListenActive]），
+     * 会话语义：L1 门控旁路 + 端点守卫旁路 + L2 停用（三处消费
+     * [isSelfListenBypassed]——hotfix v2.5.1（RCA-1）：限时会话为短窗显式授权
+     * 安全形态，旁路语义保持；常开位走同口裁决但被场景护栏收窄），
      * 手机自声与真人声一起上传识别；20s 超时 / 「停止听手机」/ 断连 三路退出。
      */
     private fun startSelfListenSession(enterReason: String) {

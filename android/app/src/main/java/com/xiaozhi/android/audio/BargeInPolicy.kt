@@ -102,6 +102,22 @@ class BargeInPolicy(
     private val guardTripCeiling: Float = 2000f,
     /** TRIP 门槛自适应系数：熔断后门槛 = max(兜底, 此系数 × rAvg) */
     private val guardTripFactor: Float = 1.3f,
+    /**
+     * AEC 态回声自适应门槛系数（hotfix v2.5.1，RCA-2，SRE v4 §7.2-2）：
+     * 豁免窗后按本播放期回声实测分布（qFlat 环形窗均值）抬升 AEC 态门槛：
+     * `effective = max(1000×2.0, 1.3 × echoMean)`。旧实现 AEC 态恒 2000——
+     * AEC 对媒体外放回声抑制不足时残余可达 2000+（清唱/大音量场景实测），
+     * 「AI 每一句都被自己的回声打断」的主诉字面场景（报告 §RCA-2）。
+     * 样本不足（< [guardMinEchoFrames] 帧）不启用，行为与旧版一致。
+     */
+    private val aecEchoAdaptiveFactor: Float = 1.3f,
+    /**
+     * 清唱（sing_song）场景门槛追加倍数（hotfix v2.5.1，RCA-2，SRE v4 §7.2-3）：
+     * 清唱期间用户主动打断意愿低、清唱回声 RMS 结构性最高（人声=TTS 同源），
+     * 播放期门槛整体再乘此系数（AEC 态 2000→3000、降级态 1500→2250，熔断/
+     * 自适应门槛同步放大）。配合「打断成功即收窗」，正常对话零影响。
+     */
+    private val singSongEchoFactor: Float = 1.5f,
     /** qFlat 环形窗容量（帧）：100 帧 = 2s 回声底估计窗 */
     private val qFlatRingFrames: Int = 100,
 ) {
@@ -155,13 +171,24 @@ class BargeInPolicy(
     /** 上一次 guard 打断（无抬升计数型触发）时刻；间隔判定基准 */
     private var lastGuardTriggerMs: Long? = null
 
-    /** qFlat 环形窗（回声底估计）：仅收 playbackActive ∧ micDegraded 帧 RMS */
+    /** qFlat 环形窗（回声底估计）：hotfix v2.5.1 起收 playbackActive 帧 RMS
+     *  （AEC/降级两态统一——AEC 态回声自适应门槛与本熔断器共用本窗） */
     private val echoRing = FloatArray(qFlatRingFrames)
     private var echoRingPos = 0
 
+    /** 环形窗均值（本播放期回声实测分布）：AEC 态自适应门槛（1.3×echoMean）
+     *  与 qFlat 熔断判据的数据源。空窗返回 0（调用方有样本数前置门控） */
+    private fun echoMeanRms(): Float {
+        if (echoRingCount <= 0) return 0f
+        var sum = 0.0
+        for (i in 0 until echoRingCount) sum += echoRing[i]
+        return (sum / echoRingCount).toFloat()
+    }
+
     /**
-     * 触发判定窗 RMS 收集（rAvg 的数据源）：判定态中降级态超阈帧逐帧入列，
-     * 触发成功时求均值（不用峰值帧，防 TTS 波形波动误判），随后与累计一起清空。
+     * 触发判定窗 RMS 收集（rAvg 的数据源）：判定态中超阈帧逐帧入列
+     * （hotfix v2.5.1 起不再限降级态——AEC 态熔断共用），触发成功时求均值
+     * （不用峰值帧，防 TTS 波形波动误判），随后与累计一起清空。
      */
     private val triggerRmsWindow = ArrayList<Float>(qFlatRingFrames)
 
@@ -199,16 +226,26 @@ class BargeInPolicy(
      *
      * @param nowMs 单调时钟毫秒
      * @param rms 本帧 PCM RMS
-     * @param playbackActive 播放器是否正在实际出声（AudioPlayer.isPlayingState）。
+     * @param playbackActive 播放器是否正在实际出声。
+     *        hotfix v2.5.1（RCA-2，SRE v4 §7.2-1）起由 MainViewModel 传入
+     *        `isPhoneAudioActive()` **聚合先验**（TTS 出声 ∨ 应用内音乐
+     *        PLAYING/LOADING ∨ 外部音乐 isMusicActive 弱先验）：应用内/外部
+     *        音乐出声期打断判定同样带回声余量——旧实现只喂 ttsPlaybackActive，
+     *        音乐期按"无回声"处理，与 L1 门控先验口径割裂（报告 §RCA-5）。
      *        true 时绝对能量门槛乘以回声余量倍数——AEC 正常态用
-     *        [echoAbsoluteFactor]（既"压制 AEC 残余回声误判"又符合"插话需
-     *        盖过扬声器"的物理直觉）；micDegraded 态用
+     *        [echoAbsoluteFactor]（hotfix v2.5.1 起叠加 [aecEchoAdaptiveFactor]
+     *        × 本播放期回声实测均值）；micDegraded 态用
      *        [degradedEchoAbsoluteFactor]（未熔断）或 [tripThreshold]（已熔断）。
      * @param micDegraded 麦克风链路是否无硬件回声抑制（音源降级为 MIC 或
      *        FAITHFUL 保真模式，见 AudioRecorder.isEchoUnguarded）。默认 false
      *        ——既有调用点/单测零改动兼容（hotfix 125.1 §1.2 接线要求）；
-     *        false 时 echoGuard 全逻辑不激活（qFlat 窗不收、strike 不计、
-     *        熔断门槛不生效）。
+     *        hotfix v2.5.1（RCA-2，SRE v4 §7.2-2）起 echoGuard 三条件熔断对
+     *        AEC 态同样生效（原"仅降级态激活"是 RCA-2 存量缺口——AEC 对媒体
+     *        回声无效机型同样会循环误打断），qFlat 观测窗两态统一收帧。
+     * @param singSongActive 清唱（sing_song）播放期守卫（hotfix v2.5.1，RCA-2，
+     *        SRE v4 §7.2-3）：true 时播放期门槛整体追加 [singSongEchoFactor]
+     *        倍数——清唱期间用户主动打断意愿低、清唱回声 RMS 结构性最高
+     *        （人声=TTS 同源）。默认 false（非清唱播报零影响）。
      * @return true = 确认有效人声（时长 + 能量双门槛满足），应执行打断。
      *         打断后本类进入冷却窗，冷却期内不会再次返回 true。
      */
@@ -217,13 +254,15 @@ class BargeInPolicy(
         rms: Float,
         playbackActive: Boolean = false,
         micDegraded: Boolean = false,
+        singSongActive: Boolean = false,
     ): Boolean {
-        // 0) echoGuard 观测采样（不参与判定，仅熔断器数据源）：
-        //    仅降级态 + 播放中收帧（回声只在该组合下存在——打断后播放器
-        //    stopAndClear → playbackActive=false，冷却期帧自然不收）；
-        //    豁免窗内照收（开场期回声是真实回声底样本，且窗清空以
-        //    onTtsStart 为界，播放期对齐）。AEC 态（micDegraded=false）不收。
-        if (playbackActive && micDegraded) {
+        // 0) echoGuard 观测采样（不参与判定，仅熔断器/AEC 自适应门槛数据源）：
+        //    播放中收帧（回声只在播放期存在——打断后播放器 stopAndClear →
+        //    playbackActive=false，冷却期帧自然不收）；豁免窗内照收（开场期
+        //    回声是真实回声底样本，且窗清空以 onTtsStart 为界，播放期对齐）。
+        //    hotfix v2.5.1（RCA-2）：原"仅降级态收帧"改为两态统一收——AEC 态
+        //    回声自适应门槛与 AEC 态熔断器共用本窗（§7.2-2）。
+        if (playbackActive) {
             echoRing[echoRingPos] = rms
             echoRingPos = (echoRingPos + 1) % qFlatRingFrames
             if (echoRingCount < qFlatRingFrames) echoRingCount++
@@ -243,7 +282,13 @@ class BargeInPolicy(
         }
         // 3) 能量双门槛：绝对能量（播放中带回声余量）+ 相对基线突增
         val effectiveAbsMin = if (playbackActive) {
-            if (micDegraded) {
+            // hotfix v2.5.1（RCA-2，SRE v4 §7.2-2/§7.2-3）：
+            //  - AEC 态门槛自适应：max(静态 2000, 1.3 × 本播放期回声实测均值)——
+            //    AEC 对媒体外放回声抑制不足时残余可超 2000（清唱/大音量实测），
+            //    恒定门槛不足以覆盖；样本 <40 帧不启用（数据不足不做毁灭性收紧）；
+            //  - 清唱（sing_song）场景整体追加 singSongEchoFactor 倍数；
+            //  - 降级态分支（trip/1.5×）维持 hotfix 125.1 Rev2 定稿语义零改动。
+            val base = if (micDegraded) {
                 if (isTripped) {
                     // TRIP 熔断后（会话级生效）：max(2000, 1.3×rAvg)，
                     // rAvg 是触发瞬间的已证实回声观测值，无估计误差
@@ -252,9 +297,17 @@ class BargeInPolicy(
                     absoluteMinRms * degradedEchoAbsoluteFactor
                 }
             } else {
-                // AEC 正常态：维持 v2.3.9 治理参数，hotfix 125.1 定稿明确不动
-                absoluteMinRms * echoAbsoluteFactor
+                maxOf(
+                    absoluteMinRms * echoAbsoluteFactor,
+                    if (echoRingCount >= guardMinEchoFrames) {
+                        aecEchoAdaptiveFactor * echoMeanRms()
+                    } else {
+                        0f
+                    },
+                    if (isTripped) tripThreshold else 0f,
+                )
             }
+            if (singSongActive) base * singSongEchoFactor else base
         } else {
             absoluteMinRms
         }
@@ -262,11 +315,12 @@ class BargeInPolicy(
         return if (isBurst) {
             gapFrames = 0
             voiceAccumMs += frameMs
-            if (micDegraded) triggerRmsWindow.add(rms) // rAvg 数据源（仅降级态）
+            triggerRmsWindow.add(rms) // rAvg 数据源（hotfix v2.5.1 起两态统一收集）
             if (voiceAccumMs >= minVoiceMs) {
                 // 有效人声确认：触发打断、进入冷却窗
-                // 3.5) echoGuard 熔断判定（Rev 2，仅降级态；在触发瞬间做行为级判定）
-                if (micDegraded) evaluateEchoGuard(nowMs)
+                // 3.5) echoGuard 熔断判定（Rev 2；hotfix v2.5.1 起 AEC 态同样
+                // 接入——"仅降级态"是 RCA-2 存量缺口，SRE v4 §7.2-2）
+                evaluateEchoGuard(nowMs)
                 resetAccumulation()
                 lastTriggerMs = nowMs
                 true
@@ -295,7 +349,8 @@ class BargeInPolicy(
     }
 
     /**
-     * echoGuard 三条件熔断判定（Rev 2 §1.1，在触发瞬间调用，仅降级态）：
+     * echoGuard 三条件熔断判定（Rev 2 §1.1，在触发瞬间调用；hotfix v2.5.1 起
+     * AEC/降级两态统一执行，原"仅降级态"为 RCA-2 存量缺口，SRE v4 §7.2-2）：
      *  1. 无叠加抬升：rAvg（触发判定窗 360ms 内超阈帧均值）< 1.5 × qFlat
      *     （本播放期回声底=环形窗均值）。真人插话必有叠加抬升（V≥1100 时
      *     rAvg/qFlat ≥ 1.5，与门槛可达条件数学重合）；纯回声/稳态噪声
@@ -306,8 +361,9 @@ class BargeInPolicy(
      *     单调累计，真人打断不计数也不清零）。
      * 前置安全阀：本播放期回声样本 <40 帧（0.8s）→ 跳过全部判定
      * （数据不足不做毁灭性判定，strike 不增）——短应答快问快打场景。
-     * TRIP 动作：本会话余下降级态门槛 = max(2000, 1.3×rAvg)，并生成
-     * [GuardTrip] 观测事件（MainViewModel 打 ECHO_GUARD_TRIP 行）。
+     * TRIP 动作：本会话余下打断门槛（降级态与 AEC 态同公式）=
+     * max(2000, 1.3×rAvg)，并生成 [GuardTrip] 观测事件（MainViewModel 打
+     * ECHO_GUARD_TRIP 行）。
      */
     private fun evaluateEchoGuard(nowMs: Long) {
         // 前置安全阀：样本量不足（本播放期 <0.8s 回声）跳过判定，strike 不增

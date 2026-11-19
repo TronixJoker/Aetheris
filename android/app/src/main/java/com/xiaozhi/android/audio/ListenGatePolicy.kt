@@ -51,6 +51,18 @@ package com.xiaozhi.android.audio
  * 构造签名兼容：默认参数 = v2.3.12 固定门槛行为（adaptive=false，既有单测不破坏）；
  * 生产接线用 [adaptive] 工厂方法启用三件套。
  *
+ * hotfix v2.5.1（自声回声输出中断，SRE v4 报告 RCA-3 / §7.3 四项 L1 加固）：
+ *  1. 回声底上升沿初始化改「前 N 帧中位数」+ 突强帧快速回填（器乐跃迁帧
+ *     vadActive=false 达阈时以 α=0.5 回填并退出开门累计）——堵「音乐突强
+ *     100ms 就放行」的 EMA 滞后缺口（§3.1）；
+ *  2. 播放期抬升系数 1.5 → 2.0/2.5 分档（回声底 ≥1500 用高段，§7.3-1）+
+ *     播放期开门 streak 翻倍（5→10 帧，§7.3-2）；
+ *  3. 播放期 holdoff 冻结 streak 计数——持续回声不再能"holdoff 一到立即带
+ *     全回声预滚开门"（§3.3）；非播放期 holdoff 语义不变（首包提速保留）；
+ *  4. 新增 [wasGateOpenWithinMs] 时间窗基准：伪端点守卫从「everOpened 会话级
+ *     一次性失效」升级为「距最后开门态 >2s 且播放中即吞」（§3.2/§7.3-4）。
+ * 黄金对照不变量：非播放期（playbackActive=false）全路径与 v2.3.13 逐字节等价。
+ *
  * v2.5.0 播放感知扩展（「手机自声识别控制」设计 §4.1，L1 主防线）：
  * 手机自身发声（TTS 播报 / 应用内音乐 / 可探测外部音乐）期间，麦克风必然收到
  * 回声（扬声器→空气→麦克物理通路，硬件 AEC 失效机型更甚），旧版会把回声当
@@ -112,10 +124,54 @@ class ListenGatePolicy(
 
     // ==================== v2.5.0 播放感知扩展（手机自声识别控制 §4.1，L1 主防线） ====================
 
-    /** 播放期开门门槛抬升系数：`抬升门槛 = max(常规门槛, 回声底 × 本系数)`。
-     *  依据（设计 §4.1-2）：近场真人 vs 扬声器回声物理增益差 3~10×，取保守下沿 1.5
-     *  偏召回真人（漏识别真人的代价 > 音乐瞬态漏进一帧的代价，后者由 L2 兜底） */
-    private val playbackLiftFactor: Float = 1.5f,
+    /**
+     * 播放期开门门槛抬升系数：`抬升门槛 = max(常规门槛, 回声底 × 本系数)`。
+     * 依据（设计 §4.1-2）：近场真人 vs 扬声器回声物理增益差 3~10×，取保守下沿
+     * 偏召回真人（漏识别真人的代价 > 音乐瞬态漏进一帧的代价，后者由 L2 兜底）。
+     *
+     * hotfix v2.5.1（RCA-3-2，SRE v4 §7.3-1）：1.5 → 2.0。实测锚点：流行乐副歌
+     * 跃迁 3~10× 时 1.5× 的滞后窗内门槛持续低于真实回声（α=0.2 收敛 63% 需
+     * 100ms），「音乐突强 100ms 就放行」；2.0× 下副歌回声（≈2×稳态底）落回
+     * 门外，3× 物理增益下沿的真人不受伤。
+     */
+    private val playbackLiftFactor: Float = 2.0f,
+
+    /** hotfix v2.5.1（RCA-3-2，SRE v4 §7.3-1「按回声底分段：底噪越高抬得越多」）：
+     *  回声底 ≥ [playbackLiftTierBoundaryRms] 时改用高段系数——大回声环境的
+     *  AEC 残余/大音量外放场景绝对余量需求更高（1.3~1.5× 阶跃常见的现场） */
+    private val playbackLiftFactorHigh: Float = 2.5f,
+
+    /** hotfix v2.5.1：高段抬升系数的分档边界（回声底 RMS） */
+    private val playbackLiftTierBoundaryRms: Float = 1500f,
+
+    /**
+     * 播放期突强帧回填系数（hotfix v2.5.1，RCA-3-1，SRE v4 §3.1/§7.3）：
+     * 旧实现 EMA 仅「低于抬升门槛」帧更新——突强帧不回填基线，回声底永远滞后
+     * 于音乐包络峰值。现播放期关门期「达抬升门槛且 VAD 未检出人声」的帧
+     * （=器乐突强/瞬态，非真人声）以快速 α 回填回声底：门槛在 1~2 帧（20~40ms）
+     * 内追平包络跃迁并自锁（突强帧随后落回门外），堵「突强 100ms 放行」缺口。
+     * 真人声帧（vadActive=true）不回填——防真人叠加把回声底抬高、门槛升到
+     * 真人能量之上（硬约束③「播乐中真人指令仍可识别」，对照原「低于门槛」
+     * 门控的收尾修复语义）。
+     */
+    private val playbackBurstBackfillAlpha: Float = 0.5f,
+
+    /**
+     * 播放期开门 streak 翻倍系数（hotfix v2.5.1，RCA-3-2，SRE v4 §7.3-2）：
+     * 播放期开门所需连续超阈帧数 = [openFrames] × 本系数（5→10 帧 = 200ms），
+     * 与抬升门槛 2.0× 叠加，音乐突强/人声副歌回声更难凑满开门窗。
+     * 非播放期不变（v2.3.13 行为零回退，黄金对照门禁）。
+     */
+    private val playbackOpenFramesFactor: Int = 2,
+
+    /**
+     * 播放期回声底上升沿初始化采样帧数（hotfix v2.5.1，RCA-3-1，SRE v4 §7.3
+     * 「上升沿初始化改用前 N 帧峰值中位数」）：首帧 RMS 若落在弱拍/乐句间隙，
+     * 回声底被钉在极低值、抬升门槛形同虚设。改为采集前 N 帧（200ms）取中位数
+     * 初始化（与底噪 warmup 同构，中位数抗瞬态污染）；采集期内 streak 冻结
+     * （门槛尚未抬升，防止音乐人声在 unprotected 窗内凑满开门）。
+     */
+    private val playbackFloorInitFrames: Int = 10,
 
     /** 回声底 EMA 平滑系数（设计 §4.1-1）：时间常数 ≈100ms（50 帧收敛 90%+），
      *  可跟上音乐包络变化（前奏→副歌的能量跃迁） */
@@ -131,6 +187,31 @@ class ListenGatePolicy(
      *  轻声/远场漏判路径，调用方应输出诊断快照形成真机观测闭环 */
     var everOpened: Boolean = false
         private set
+
+    /**
+     * 最后一次处于「开门态」的时刻（单调时钟毫秒，hotfix v2.5.1 / RCA-3-4）：
+     * 开门瞬间置位、开门态每帧刷新、[onListeningStart] 复位为 0。
+     * 供 MainViewModel 播放期伪端点守卫做**时间窗语义**判定（SRE v4 §7.3-4）：
+     * 旧实现 `!everOpened` 是会话级一次性失效——真人开过一次门后守卫对整个
+     * 会话失明，音乐继续污染 VAD 的伪端点不再被吞（报告 §3.2 翻车场景）。
+     * 新语义：收尾时刻距最后开门态时刻 ≤2s 视为「收尾有真人上下文」正常放行，
+     * 否则播放中即吞（真句收尾距最后一次开门态通常 <1s，不受影响）。
+     */
+    // @Volatile（hotfix v2.5.1 评审 🔴-1 接线修复，RCA-3-4）：本字段由录音帧循环
+    // 线程（process 写：开门置位 + 开门态逐帧刷新）与 VAD 工作线程
+    // （MainViewModel.onLocalSpeechEnd → wasGateOpenWithinMs 读）跨线程共享——
+    // Long 字段在 32 位 ART 上非原子（JLS §17.7 允许撕裂读），必须 volatile
+    // 防撕裂并保证跨线程可见性（接线后 wasGateOpenWithinMs 成为第二读点）。
+    @Volatile
+    private var lastGateOpenMomentMs = 0L
+
+    /**
+     * 播放期伪端点守卫的时间窗判定（RCA-3-4，SRE v4 §7.3-4）：
+     * 收尾时刻（[nowMs]）距最后一次开门态时刻 ≤[windowMs] → true（收尾有真人
+     * 上下文，守卫放行）；从未开过门或距最后开门态已超窗 → false（守卫可吞）。
+     */
+    fun wasGateOpenWithinMs(windowMs: Long, nowMs: Long): Boolean =
+        lastGateOpenMomentMs > 0L && nowMs - lastGateOpenMomentMs <= windowMs
 
     /** 预滚环形缓冲（容量 = preRollMs / frameMs 帧） */
     private val preRollCapacity = (preRollMs / frameMs).toInt().coerceAtLeast(1)
@@ -162,13 +243,21 @@ class ListenGatePolicy(
 
     /**
      * 回声底估计（v2.5.0 §4.1-1）：播放期扬声器回声在麦克里的稳态 RMS 基线。
-     *  - 播放上升沿以首帧 RMS 初始化（EMA 冷启动）；
+     *  - 播放上升沿采集前 [playbackFloorInitFrames] 帧取中位数初始化
+     *    （hotfix v2.5.1 RCA-3-1：原首帧 RMS 初始化在弱拍起步会把回声底钉低，
+     *    中位数抗乐句间隙/瞬态污染，与底噪 warmup 同构）；
      *  - 仅「关门期且出 holdoff」做 EMA 更新（开门期/holdoff 期不更新——与底噪 nf
      *    同语义，防真人叠加与瞬态污染基线）；
-     *  - null = 未初始化（非播放期或上升沿尚未出现，此时抬升门槛不生效）。
+     *    hotfix v2.5.1 RCA-3-1 追加：达抬升门槛且 vadActive=false 的突强帧
+     *    （器乐跃迁，非真人声）以 [playbackBurstBackfillAlpha] 快速回填——
+     *    旧实现突强帧不回填导致基线永远滞后于音乐包络峰值（SRE v4 §3.1）；
+     *  - null = 未初始化（非播放期或上升沿采样窗未满，此时抬升门槛不生效）。
      *  跨会话保留：音乐持续跨聆听会话时基线不重学（与 nf 同生命周期语义）。
      */
     private var playbackFloorRms: Float? = null
+
+    /** 上升沿初始化采样窗（hotfix v2.5.1 RCA-3-1）：填满取中位数后清空 */
+    private val playbackFloorInitSamples = ArrayList<Float>(playbackFloorInitFrames)
 
     /** 上一帧的播放门控态（播放上升沿检测用，纯簿记变量，不影响输出） */
     private var playbackActivePrev = false
@@ -231,6 +320,12 @@ class ListenGatePolicy(
         vadSpeechStreakMs = 0L
         // v2.5.0：播放门控观测计数按会话清零（会话级汇总口径，§6.5）
         playbackGateBlockedLoudFrames = 0L
+        // hotfix v2.5.1 RCA-3-4：时间窗守卫基准复位——新聆听会话内守卫恢复
+        // 「未开门即吞」语义（与 everOpened 复位对齐），开门后随帧刷新
+        lastGateOpenMomentMs = 0L
+        // hotfix v2.5.1 RCA-3-1：上升沿初始化采样窗复位（跨会话残留会导致
+        // 新播放期用陈旧样本初始化回声底）
+        playbackFloorInitSamples.clear()
     }
 
     /**
@@ -247,8 +342,14 @@ class ListenGatePolicy(
      *        可探测外部音乐的强/弱先验聚合，由 MainViewModel.isPhoneAudioActive 供给）。
      *        播放期启用回声底 EMA + 开门门槛抬升 + VAD 佐证禁用 + 底噪不更新；
      *        默认 false = 非播放期，**逐字节等价 v2.3.13 行为**（黄金对照门禁）。
-     * @param selfListenActive v2.5.0 新增（§4.5 L3）：显式自声识别会话中（语音指令
-     *        限时会话或设置开关常开）→ 旁路全部播放门控逻辑（等效 playbackActive=false）。
+     * @param selfListenActive v2.5.0 新增（§4.5 L3）；hotfix v2.5.1（RCA-1 场景护栏，
+     *        SRE v4 §7.1-a）语义收窄为「调用方裁决的应旁路口径」（MainViewModel
+     *        .isSelfListenBypassed 供给，纯函数 SelfListenSession.composeSelfListenBypass
+     *        单测固定）：限时会话激活，或常开位开启且处于音乐发声期（无 TTS 出声）。
+     *        true → 旁路全部播放门控逻辑（等效 playbackActive=false）。
+     *        旧语义「常开=等效永久会话（三防线整体旁路）」已废弃——TTS/清唱播放期
+     *        常开位不再旁路（自问自答循环直接根因 RCA-1），本策略侧保持不变：
+     *        场景裁决在调用方，本类只消费裁决结果（纯 Kotlin 可单测边界不变）。
      * @return 需要上传的帧（开门：当前帧；开门瞬间：预滚 + 当前帧；
      *         关门且到 keepalive 时刻：当前帧；其余：空列表 = 不上传）
      */
@@ -266,20 +367,40 @@ class ListenGatePolicy(
             preRoll.removeFirst()
         }
 
-        // ===== v2.5.0 播放门控聚合（§4.1）：L3 自声识别会话旁路一切播放逻辑 =====
+        // ===== v2.5.0 播放门控聚合（§4.1）：应旁路帧（hotfix v2.5.1 RCA-1 后=
+        // 限时会话或常开+音乐发声期，裁决在调用方）旁路一切播放门控逻辑 =====
         val playbackGated = playbackActive && !selfListenActive
         // 常规门槛先算（纯函数无副作用）：本帧抬升门槛与回声底更新条件共用
         val baseThresholdRms = currentOpenThresholdRms()
         if (playbackGated) {
-            // 播放上升沿：回声底以首帧 RMS 初始化（EMA 冷启动，§4.1-1）。
+            // 播放上升沿：回声底采集窗启动（hotfix v2.5.1 RCA-3-1，§4.1-1）。
+            // 旧实现以首帧 RMS 初始化——上升沿若落在弱拍/乐句间隙，回声底被钉在
+            // 极低值、抬升门槛形同虚设（SRE v4 §3.1 证据链末条）。改为采集
+            // [playbackFloorInitFrames] 帧取**中位数**初始化（抗瞬态污染，与底噪
+            // warmup 同构）；采集期内 streak 冻结（见下方 initFrozen），门槛尚未
+            // 抬升的 unprotected 窗内不得凑满开门。
             // 音乐跨会话持续时 playbackActivePrev 保持 true，基线不重学（跨会话保留）
             if (!playbackActivePrev) {
-                playbackFloorRms = rms
+                playbackFloorInitSamples.clear()
+                playbackFloorInitSamples.add(rms)
+            } else if (playbackFloorRms == null) {
+                playbackFloorInitSamples.add(rms)
+                if (playbackFloorInitSamples.size >= playbackFloorInitFrames) {
+                    val sorted = playbackFloorInitSamples.sorted()
+                    playbackFloorRms = sorted[sorted.size / 2]
+                    playbackFloorInitSamples.clear()
+                }
             }
             // 本帧抬升门槛以「入场时」的回声底计算（判定与基线更新共用同一门槛
             // 视图，本帧 EMA 更新不反馈进本帧更新条件——避免先更新后判定的
-            // 顺序耦合）
-            val openThresholdNow = maxOf(baseThresholdRms, (playbackFloorRms ?: 0f) * playbackLiftFactor)
+            // 顺序耦合）。hotfix v2.5.1 RCA-3-2：系数按回声底分档（高底噪环境
+            // 抬得更多，§7.3-1）
+            val liftFactorNow = if ((playbackFloorRms ?: 0f) >= playbackLiftTierBoundaryRms) {
+                playbackLiftFactorHigh
+            } else {
+                playbackLiftFactor
+            }
+            val openThresholdNow = maxOf(baseThresholdRms, (playbackFloorRms ?: 0f) * liftFactorNow)
             // 回声底 EMA：仅「关门期且出 holdoff 且低于抬升门槛」的帧更新。
             // 收尾修复（对照 §4.1-2 与单测黄金用例）：原实现缺「低于门槛」门控，
             // 真人叠加/音乐突强帧会持续把基线抬高 → 门槛跟着升到能量之上 →
@@ -301,13 +422,21 @@ class ListenGatePolicy(
         // 门槛自适应抬坏（停播后门槛回落由 nf 跨会话 EMA 自然恢复）
         // （baseThresholdRms 已前移至播放门控块之前计算，此处直接复用）
         val openThreshold = if (playbackGated) {
-            // 播放期抬升门槛（§4.1-2）：max(常规门槛, 回声底 × 1.5)。
-            // 回声底未初始化（理论仅首帧前一瞬）时回落常规门槛，行为安全。
-            // 注：此处回声底为本帧 EMA 更新后的值，但 loud 判定与「入场视图」逐帧
-            // 等价：入场达阈 ⇒ EMA 跳过（门槛不变）；入场欠阈 ⇒ 更新后的门槛仍
-            // 高于本帧 rms（floor1 介于 floor0 与 rms 之间，1.5×floor1 或 base
-            // 均 > rms），两视图判定一致
-            val lifted = (playbackFloorRms ?: 0f) * playbackLiftFactor
+            // 播放期抬升门槛（§4.1-2）：max(常规门槛, 回声底 × 分档系数)。
+            // hotfix v2.5.1 RCA-3-2（SRE v4 §7.3-1）：系数 1.5 → 2.0/2.5 分档。
+            // 回声底未初始化（上升沿采样窗未满）时回落常规门槛，行为安全。
+            // 注：此处回声底为本帧 EMA/回填更新后的值，但 loud 判定与「入场视图」
+            // 逐帧等价：入场达阈 ⇒ EMA/回填跳过（门槛不变）；入场欠阈 ⇒ 更新后的
+            // 门槛仍高于本帧 rms（floor1 介于 floor0 与 rms 之间，分档系数不因
+            // 欠阈更新跨档翻转：floor1∈[floor0,rms)，若 floor0 与 rms 同档则
+            // floor1 亦同档；跨档情形 floor1 更大、门槛更高、欠阈帧依旧欠阈），
+            // 两视图判定一致
+            val liftFactor = if ((playbackFloorRms ?: 0f) >= playbackLiftTierBoundaryRms) {
+                playbackLiftFactorHigh
+            } else {
+                playbackLiftFactor
+            }
+            val lifted = (playbackFloorRms ?: 0f) * liftFactor
             maxOf(baseThresholdRms, lifted)
         } else {
             baseThresholdRms
@@ -350,28 +479,60 @@ class ListenGatePolicy(
         }
 
         val loud = rms >= openThreshold
-        // v2.5.0 观测计数（§6.5 SELF_ECHO_GATE_BLOCKED）：播放门控期被抬升门槛
-        // 挡下的「本可计入开门累计」帧（达到常规门槛但未达抬升门槛）。
+        // hotfix v2.5.1 RCA-3-1（SRE v4 §3.1/§7.3）：播放期器乐突强帧治理——
+        // 「达抬升门槛且 VAD 未检出人声」的关门帧（器乐跃迁/瞬态，非真人声）：
+        //  ① 以快速 α 回填回声底：门槛 1~2 帧（20~40ms）内追平包络跃迁并自锁，
+        //     堵「音乐突强 100ms 就放行」（旧实现突强帧不回填基线，滞后窗全开）；
+        //  ② 不计入开门 streak（突强帧不再为开门积累能量）。
+        // 真人声帧（vadActive=true）不回填也不排除——硬约束③（播乐中真人指令
+        // 仍可识别）：silero 检出的人声按开门候选处理，其能量不污染回声底。
+        // 采集窗内（回声底未初始化）不回填（streak 冻结已覆盖该窗，见下）。
+        val playbackSurgeBlocked = playbackGated && !isOpen &&
+            nowMs >= holdoffUntilMs && playbackFloorRms != null &&
+            loud && !vadActive
+        if (playbackSurgeBlocked) {
+            playbackFloorRms = playbackFloorRms?.let { pf ->
+                pf + playbackBurstBackfillAlpha * (rms - pf)
+            }
+        }
+        // hotfix v2.5.1 RCA-3-3（SRE v4 §3.3/§7.3-3）：播放期 holdoff 冻结 streak——
+        // 旧实现 holdoff 只延迟开门动作、超阈计数照常累计，持续回声在 holdoff 内
+        // 计满 5 帧 → holdoff 一到立即带 600ms 全回声预滚开门（报告 §3.3）。
+        // 播放期 holdoff 内超阈帧不累计（出 holdoff 后重新计满才开门）；非播放期
+        // holdoff 语义不变（v2.3.9.1 首包提速：真人打断场景 holdoff 结束瞬间带预滚
+        // 开门，保留）。同理回声底采集窗（门槛未抬升的 unprotected 窗）也冻结。
+        val playbackStreakFrozen = playbackGated && !isOpen &&
+            (nowMs < holdoffUntilMs || playbackFloorRms == null)
+        // v2.5.0 观测计数（§6.5 SELF_ECHO_GATE_BLOCKED）：播放门控期被挡下的
+        // 「达常规门槛」帧——原口径=达到常规门槛但未达抬升门槛；hotfix 扩展：
+        // 被 streak 冻结/突强治理挡下的达常规门槛帧一并计入（观测口径 =
+        // 「常规门槛下本可参与开门累计、但被播放门控挡下」的帧总量）。
         // 纯埋点，不影响任何判定（详见字段注释）
-        if (playbackGated && !isOpen && !loud && rms >= baseThresholdRms) {
+        if (playbackGated && !isOpen && rms >= baseThresholdRms &&
+            (!loud || playbackStreakFrozen || playbackSurgeBlocked)
+        ) {
             playbackGateBlockedLoudFrames++
         }
-        if (loud) {
+        if (loud && !playbackSurgeBlocked && !playbackStreakFrozen) {
             loudStreak++
             quietGapFrames = 0
             lastLoudMs = nowMs
-        } else if (loudStreak > 0 && quietGapFrames < streakGapTolerateFrames) {
+        } else if (!playbackStreakFrozen && loudStreak > 0 && quietGapFrames < streakGapTolerateFrames) {
             // gap 容忍（评审 🔴 修复）：累计未清零且回落未超容忍窗 → 保持 streak。
             // 轻声/远场语音"响-轻-响-轻"的起振波动不再整句漏传；
             // 回落帧本身不计入 streak，有效能量要求不变
+            // hotfix：突强帧（surgeBlocked）视同回落帧走容忍窗，不清零 streak
             quietGapFrames++
-        } else {
+        } else if (!playbackStreakFrozen) {
             loudStreak = 0
             quietGapFrames = 0
         }
 
         // ===== 开门态 =====
         if (isOpen) {
+            // hotfix v2.5.1 RCA-3-4：开门态每帧刷新时间窗守卫基准（收尾时刻距
+            // 「最后处于开门态」的时长是守卫判据，见 [wasGateOpenWithinMs]）
+            lastGateOpenMomentMs = nowMs
             if (nowMs - lastLoudMs <= hangoverMs) {
                 // 挂起保持：句间自然停顿不上传断流。
                 // 开门期间预滚无意义，随手清空，防止关门后重开时回放陈旧音频
@@ -388,21 +549,29 @@ class ListenGatePolicy(
         // ===== 关门态 =====
         // holdoff：进入聆听初期，只积累预滚与连续超阈计数，不放行也不 keepalive。
         // 若真人在此期间持续说话（如打断场景），holdoff 结束的第一帧即可带预滚开门。
+        // hotfix v2.5.1 RCA-3-3 例外：播放期 holdoff 内 streak 已冻结（见上），
+        // 持续回声不再能"holdoff 一到立即开门"。
         if (nowMs < holdoffUntilMs) {
             return emptyList()
         }
-        // 开门条件（能量主路径）：累计超阈帧数足够（loud 帧计满 [openFrames]，
-        // 容忍窗内的回落帧不计入；若 streak 在 holdoff 期间已计满，过期后第一帧
-        // 即开门，即使该帧回落也成立——只是提前 1–2 帧放行，无副作用）。
+        // 开门条件（能量主路径）：累计超阈帧数足够（loud 帧计满 openFrames，
+        // 容忍窗内的回落帧不计入；播放期按 [playbackOpenFramesFactor] 翻倍）。
         // 观察放行（佐证降级路径，v2.3.13）：武装后 VAD 在说话的帧直接放行——
         // 能量门槛把真人轻声整句挡住的实证下，silero VAD 持续检出人声 ≥1s 即
         // 可信为真人语音，不再要求 RMS 过门槛。
         // v2.5.0 §4.1-3：播放期「armed 不触发观察放行」——即使武装在播放开始前
         // 已合法获得，播放期也不得经此通道放行（音乐人声污染 silero）
         val observeReleasePermitted = observeFallbackArmed && vadActive && !playbackGated
-        if (loudStreak >= openFrames || observeReleasePermitted) {
+        val requiredOpenFrames = if (playbackGated) {
+            openFrames * playbackOpenFramesFactor
+        } else {
+            openFrames
+        }
+        if (loudStreak >= requiredOpenFrames || observeReleasePermitted) {
             isOpen = true
             everOpened = true
+            // hotfix v2.5.1 RCA-3-4：开门瞬间置位时间窗守卫基准
+            lastGateOpenMomentMs = nowMs
             if (!loud) {
                 // 观察放行开门：当前帧低于能量门槛（轻声），lastLoudMs 需对齐
                 // hangover 语义（该帧时刻起保持开门），否则下一帧立即判关门

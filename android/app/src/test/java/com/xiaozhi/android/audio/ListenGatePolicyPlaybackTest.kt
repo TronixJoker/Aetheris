@@ -142,17 +142,22 @@ class ListenGatePolicyPlaybackTest {
     // ==================== ② 回声底 EMA 收敛与冻结 ====================
 
     @Test
-    fun `回声底EMA - 上升沿首帧初始化且holdoff期冻结`() {
+    fun `回声底EMA - 上升沿中位数采集窗初始化且holdoff期冻结`() {
         val p = ListenGatePolicy()
         p.onListeningStart(0L, echoRisk = true)
         var t = 0L
-        // 播放上升沿（首帧 700）：floor 初始化为 700
+        // hotfix v2.5.1 RCA-3-1：首帧不再立即初始化——进入 10 帧（200ms）中位数
+        // 采集窗（旧实现首帧钉值：上升沿落弱拍/间隙时门槛形同虚设）
         feed(p, t, 700f, playback = true); t += FRAME_MS
-        assertEquals(700f, p.currentPlaybackFloorRms(), 0.001f)
-        // holdoff（600ms）内喂 900：EMA 冻结，floor 保持 700
-        repeat(29) { feed(p, t, 900f, playback = true); t += FRAME_MS }
+        assertEquals("采集窗未满时 floor 不初始化（-1）", -1f, p.currentPlaybackFloorRms(), 0.001f)
+        // 采集窗剩余 9 帧 700（holdoff 内）→ 第 10 帧（t=180）中位数初始化
+        repeat(9) { feed(p, t, 700f, playback = true); t += FRAME_MS }
+        assertEquals("采集窗满 → 中位数初始化 floor=700", 700f, p.currentPlaybackFloorRms(), 0.001f)
+        // holdoff 内继续喂 900（t=200..580，共 20 帧）：EMA 冻结（更新要求出
+        // holdoff），floor 保持 700
+        repeat(20) { feed(p, t, 900f, playback = true); t += FRAME_MS }
         assertEquals("holdoff 期 EMA 应冻结", 700f, p.currentPlaybackFloorRms(), 0.001f)
-        // 出 holdoff 后 EMA 开始向 900 收敛
+        // 出 holdoff 后 EMA 开始向 900 收敛（t=600 ≥ holdoffUntilMs=600）
         feed(p, t, 900f, playback = true); t += FRAME_MS
         assertEquals("出 holdoff 后第一帧 EMA：700+0.2×200=740", 740f, p.currentPlaybackFloorRms(), 0.001f)
     }
@@ -179,13 +184,14 @@ class ListenGatePolicyPlaybackTest {
         val p = ListenGatePolicy()
         p.onListeningStart(0L, echoRisk = true)
         var t = 0L
-        // 稳态音乐建立回声底 600（holdoff 30 帧）
+        // 稳态音乐建立回声底 600（采集窗 10 帧 holdoff 内完成中位数初始化）
         repeat(30) { feed(p, t, MUSIC_STEADY, playback = true); t += FRAME_MS }
-        // 真人叠加开门（1600 ≥ 900 抬升门槛）
-        repeat(5) { feed(p, t, VOICE_OVER_MUSIC, playback = true); t += FRAME_MS }
+        // 真人叠加开门（1600 ≥ 600×2.0=1200 抬升门槛；hotfix v2.5.1：播放期开门
+        // streak 翻倍 5×2=10 帧；vad=true 按 VAD 检出真人处理——不触发突强回填）
+        repeat(10) { feed(p, t, VOICE_OVER_MUSIC, vad = true, playback = true); t += FRAME_MS }
         assertTrue(p.isOpen)
         val floorAtOpen = p.currentPlaybackFloorRms()
-        assertEquals("开门时 floor 应为稳态 600", 600f, floorAtOpen, 0.001f)
+        assertEquals("开门时 floor 应为稳态 600（真人帧不污染回声底）", 600f, floorAtOpen, 0.001f)
         // 开门期间喂 800（真人叠加段）：floor 冻结（防真人声污染回声基线）
         repeat(10) { feed(p, t, 800f, playback = true); t += FRAME_MS }
         assertEquals("开门期 EMA 应冻结", floorAtOpen, p.currentPlaybackFloorRms(), 0.001f)
@@ -213,24 +219,25 @@ class ListenGatePolicyPlaybackTest {
         var t = 0L
         repeat(30) { feed(p, t, MUSIC_STEADY, playback = true); t += FRAME_MS } // holdoff + 预滚填满
         var flushed = emptyList<ShortArray>()
-        repeat(5) { // t=600..680：1600 ≥ 900 抬升门槛 → 5 帧累计开门
-            flushed = feed(p, t, VOICE_OVER_MUSIC, playback = true)
+        repeat(10) { // t=600..780：1600 ≥ 1200 抬升门槛（v2.5.1 分档 2.0×600）→ 10 帧开门
+            flushed = feed(p, t, VOICE_OVER_MUSIC, vad = true, playback = true)
             t += FRAME_MS
         }
         assertTrue("真人叠加声应穿透抬升门槛开门", p.isOpen)
         assertTrue(p.everOpened)
         assertEquals("开门回放应为完整 600ms 预滚（30 帧）", 30, flushed.size)
-        // 已喂 35 帧，回放最近 30 帧：marker 6..35（无重复无遗漏）
-        assertEquals(6, markerOf(flushed.first()))
-        assertEquals(35, markerOf(flushed.last()))
+        // 已喂 40 帧，回放最近 30 帧：marker 11..40（无重复无遗漏）
+        assertEquals(11, markerOf(flushed.first()))
+        assertEquals(40, markerOf(flushed.last()))
         assertEquals(flushed.size, flushed.distinctBy { markerOf(it) }.size)
     }
 
     @Test
-    fun `播放期突强1400 - 允许开门（设计§4_1-2预期边界，L2兜底）`() {
-        // 设计 §7.1-④ 明示：稳态 600 → 突强 1400（超 600×1.5=900）允许开门。
-        // 这是 EMA 滞后下的已知边界（非缺陷）：开门后的音频交给 L2 结果层匹配
-        // 歌词窗口兜底（SELF_ECHO_STT_FILTERED 观测该路径命中率）
+    fun `播放期突强1400 - 突强治理回填自锁挡下（v2_5_1 RCA-3-1 缺口关闭）`() {
+        // hotfix v2.5.1 RCA-3-1 推翻 v2.5.0 设计 §7.1-④「突强允许开门」预期边界：
+        // 稳态 600 → 突强 1400（超 600×2.0=1200 抬升门槛、VAD 未检出）→ 突强帧
+        // α=0.5 快速回填回声底并退出开门累计，门槛自锁后突强落回门外——旧实现
+        // 突强 5 帧直接开门，是「音乐突强 100ms 放行」主诉路径，L2 兜底口径废弃
         val p = ListenGatePolicy()
         p.onListeningStart(0L, echoRisk = true)
         var t = 0L
@@ -241,7 +248,12 @@ class ListenGatePolicyPlaybackTest {
             opened = p.isOpen
             t += FRAME_MS
         }
-        assertTrue("突强帧超过抬升门槛应开门（预期行为，L2 兜底）", opened)
+        assertFalse("突强帧不得凑满开门（v2.5.1 突强治理）", opened)
+        // 回填自锁：floor 600 → 1000 → 1080 → …（α=0.5 首帧快跳 + EMA 跟进）
+        assertTrue(
+            "突强帧必须快速回填（不回填则保持 600）: ${p.currentPlaybackFloorRms()}",
+            p.currentPlaybackFloorRms() > 600f
+        )
     }
 
     @Test
