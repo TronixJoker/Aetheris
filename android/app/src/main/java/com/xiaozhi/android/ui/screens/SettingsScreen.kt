@@ -13,6 +13,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -157,8 +158,20 @@ fun SettingsScreen(
                                 if (updateResult!!.changelog.isNotEmpty()) {
                                     Text("更新内容:", fontWeight = FontWeight.Medium, fontSize = 14.sp)
                                     Spacer(Modifier.height(4.dp))
+                                    // v2.5.2 修复①：「发现新版本」弹窗更新说明过长时内容区
+                                    // 无法滚动、底部内容看不到——改为限高 + 垂直滚动：
+                                    //  - 高度上限 = 屏幕高度的 55%（小屏自动缩小，大屏不吃满），
+                                    //    与标题/版本行/按钮共存不溢出；
+                                    //  - verticalScroll 让任意长度的更新说明都能完整查看。
+                                    // 其余状态（CHECKING/DOWNLOADING 等内容有限）布局不变。
+                                    val changelogMaxHeight =
+                                        (LocalConfiguration.current.screenHeightDp * 0.55f).dp
                                     Text(updateResult!!.changelog, fontSize = 13.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = changelogMaxHeight)
+                                            .verticalScroll(rememberScrollState()))
                                 }
                             }
                         }

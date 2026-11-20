@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#2196F3</color>
+    <!-- v2.5.2 修复③：桌面图标替换为黑白芯片图，自适应图标背景由旧版蓝 #2196F3
+         改为纯白 #FFFFFF（与新芯片图黑白配色一致；旧值无其他引用，直接改色）。 -->
+    <color name="ic_launcher_background">#FFFFFF</color>
 </resources>

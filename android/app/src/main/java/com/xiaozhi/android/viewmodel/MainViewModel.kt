@@ -99,6 +99,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 弱先验轮询限频：AudioManager.isMusicActive 是跨进程 binder 查询，
         // 帧循环 20ms 一帧不可直查，按 200ms 限频缓存（§4.0）
         private const val IS_MUSIC_ACTIVE_QUERY_INTERVAL_MS = 200L
+
+        // ==================== v2.5.2 修复②（P0）播放先验粘滞治理参数 ====================
+        // TTS 粘滞看门狗（修复要求 b「音乐状态加超时自动复位、防粘滞卡死」）：
+        // ttsPlaybackActive=true 但距最后一次 TTS 音频投喂超过该时长 → 强制复位 false。
+        // AudioPlayer 自然播完判定（DRAIN_IDLE_QUIET_MS=600ms）已根除粘滞主源，
+        // 本看门狗兜底防御 emit 链路异常丢失下降沿等未知回归，保证粘滞必然有界。
+        // 取值考虑：TTS 句间网络抖动/LLM 分句间隔典型 <3s，5s 不会误伤连续播报。
+        private const val TTS_STICKY_RESET_MS = 5_000L
+        // 应用内音乐 LOADING 宽限（修复要求 b）：play_music 起 LOADING 超过该时长
+        // 仍未出声 → 不再视作播放中（防 prepared 永不回调/网络挂起时 LOADING 粘滞）
+        private const val MUSIC_LOADING_GRACE_MS = 10_000L
+        // 会话级静音反证窗（修复要求 c「静音/无音频场景必须恢复正常聆听识别」）：
+        // 播放先验声称播放中 → 扬声器紧贴麦克风，必然持续产生高于常规开门门槛的
+        // 回声帧；若连续该时长一帧达阈都没有、且本会话被挡达阈帧=0（无任何真实
+        // 播放声证据）→ 判定先验为误判，本会话强制恢复正常聆听门控。按 20ms 帧计。
+        private const val PLAYBACK_PRIOR_SILENCE_RESET_FRAMES = 150 // 3s
     }
 
     private val configManager = ConfigManager(application)
@@ -194,6 +210,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * （真实下降沿取自 audioPlayer.isPlayingState，见其 collector）。
      */
     private val ttsRecentSentences = ArrayDeque<String>(2)
+    // @Volatile（v2.5.2 修复②补充）：TTS 粘滞看门狗（[consumeTtsStickyReset]）
+    // 会在录音帧循环线程补写下降沿时刻（与 collector 主线程写交错，防 32 位
+    // ART Long 撕裂，同 ListenGatePolicy.lastGateOpenMomentMs 的修复口径）
+    @Volatile
     private var ttsTailKeepUntilMs = 0L
 
     // 热词唤醒检测器（检测"珩杬"自动触发聆听）
@@ -270,8 +290,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val listenGate = ListenGatePolicy.adaptive()
     // 播放器是否正在实际出声（AudioPlayer.isPlayingState 回放最新值）：
     // 传入 [BargeInPolicy.process] 用于回声余量判定（播放中→更高能量门槛）
+    // v2.5.2 修复②（P0）：AudioPlayer 增加 TTS 自然播完判定（静默窗 600ms），
+    // 本标志的真实下降沿（播完 600ms 后）由此恢复——旧实现仅打断/destroy 才发
+    // false，首轮 TTS 后本标志永久粘滞 true，是 P0 误判「音乐播放中」的主根因
     @Volatile
     private var ttsPlaybackActive = false
+    // 最后一次 TTS 音频投喂时刻（elapsedRealtime；[handleIncomingAudio] 解码成功
+    // 即更新）：[consumeTtsStickyReset] 据此判定 ttsPlaybackActive 是否粘滞
+    // （要求 b「超时自动复位」）。写侧主线程（incomingAudio collector），读侧
+    // 录音帧循环/VAD 线程，@Volatile 保证可见性。
+    @Volatile
+    private var lastTtsAudioFedElapsedMs = 0L
+    // 应用内音乐进入 LOADING 态的时刻（elapsedRealtime；0=不在 LOADING）。
+    // musicPlayer.playState collector 维护（主线程），供 [isPhoneAudioActive]
+    // 做 LOADING 宽限判定（防 LOADING 粘滞，要求 b）。跨线程读 → @Volatile。
+    @Volatile
+    private var musicLoadingSinceElapsedMs = 0L
+    // ==================== v2.5.2 修复②（P0）会话级「播放先验静音反证」 ====================
+    // 修复要求 c「静音/无音频场景必须恢复正常聆听识别」：播放先验声称播放中、
+    // 但聆听会话内连续 [PLAYBACK_PRIOR_SILENCE_RESET_FRAMES] 帧无任何达常规门槛
+    // 的音频、且本会话 listenGate 从未拦下达阈帧（playbackGateBlockedLoudFrames==0，
+    // 无真实播放回声证据）→ 判定先验误判，置位 [playbackPriorSuspended]，本会话
+    // 剩余时间强制按非播放期门控（恢复正常聆听语义）。每次聆听会话启动复位。
+    // 线程模型：写侧仅录音帧循环线程（与 listenGate.process 同域）+ 会话启动复位
+    // （主线程）；读侧帧循环/主线程 → @Volatile。
+    @Volatile
+    private var playbackPriorSuspended = false
+    private var playbackPriorSilentStreakFrames = 0
     // 调试：SPEAKING 期间每隔若干帧打印一次 RMS/基线，便于真机排查
     private var vadDebugCounter = 0
 
@@ -472,9 +517,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             // 限时会话照旧；常开位仅「音乐发声期且无 TTS」旁路，
                             // TTS/清唱播放期保留抬升门控（旧语义「常开=等效永久会话」
                             // 整体旁路已废弃，见 isSelfListenBypassed 注释）。非播放期
-                            // 两参均为 false → 与 v2.3.13 逐字节等价（黄金对照门禁）
-                            val playbackActive = isPhoneAudioActive()
+                            // 两参均为 false → 与 v2.3.13 逐字节等价（黄金对照门禁）。
+                            // v2.5.2 修复②（P0，要求 a/c）：聆听语境先验消费点改用
+                            // [isPhoneAudioActiveForListening]——叠加会话级静音反证
+                            // 悬挂位（先验误判时本会话强制恢复非播放期门控，正常
+                            // 聆听语义全部回来）；SPEAKING 打断判定（下方分支）仍用
+                            // 原始聚合先验，回声余量语义不受悬挂影响（RCA-2 不回退）
+                            val playbackActive = isPhoneAudioActiveForListening()
                             val selfListenActive = isSelfListenBypassed()
+                            // v2.5.2 修复②（P0，要求 b/c）：会话级静音反证看门狗——
+                            // 先验声称播放中但持续无声（无真实播放回声证据）时计时，
+                            // 满 3s 判误判并置位悬挂（见 [updatePlaybackPriorSilenceWatch]）
+                            updatePlaybackPriorSilenceWatch(nowMs, rms, vadActive, playbackActive, selfListenActive)
                             for (frame in listenGate.process(
                                     nowMs, rms, pcm, vadActive,
                                     playbackActive = playbackActive,
@@ -551,6 +605,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ttsTailKeepUntilMs = lastTtsPlaybackEndElapsed + TTS_TAIL_KEEP_MS
                 }
                 ttsPlaybackActive = playing
+            }
+        }
+
+        // v2.5.2 修复②（P0·要求 b）：应用内音乐 LOADING 时刻跟踪——为
+        // [isPhoneAudioActive] 的 LOADING 宽限判定供时钟锚点（LOADING 超过
+        // [MUSIC_LOADING_GRACE_MS] 仍未出声 → 不再视作播放中，防 prepared
+        // 永不回调/网络挂起时 LOADING 状态粘滞挡住聆听）。仅主线程写。
+        viewModelScope.launch {
+            musicPlayer.playState.collect { state ->
+                musicLoadingSinceElapsedMs = if (state == MusicPlayerManager.PlayState.LOADING) {
+                    if (musicLoadingSinceElapsedMs == 0L) SystemClock.elapsedRealtime() else musicLoadingSinceElapsedMs
+                } else {
+                    0L
+                }
             }
         }
 
@@ -866,7 +934,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // hotfix v2.5.1（RCA-1，SRE v4 §7.1-a）：抑制口径换场景护栏
                         // 裁决——常开+TTS/清唱播放期的空 stt 一并抑制（漏放回声的
                         // 空转写不再弹「未识别到内容」、不触发录音自愈重启）
-                        if (isPhoneAudioActive() && !isSelfListenBypassed()) {
+                        // v2.5.2 修复②（P0·要求 c）：先验消费换聆听语境口径
+                        // [isPhoneAudioActiveForListening]——先验误判（未放歌却恒真）
+                        // 且静音反证悬挂后，空 stt 不再被抑制：恢复「未识别到内容」
+                        // 诚实反馈 + 400ms 录音自愈重启链路（静音场景的恢复路径）
+                        if (isPhoneAudioActiveForListening() && !isSelfListenBypassed()) {
                             Log.i(TAG, "SELF_ECHO_EMPTY_STT")
                             return
                         }
@@ -1407,6 +1479,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleIncomingAudio(audioData: ByteArray) {
         val decoded = opusCodec.decode(audioData)
         if (decoded != null) {
+            // v2.5.2 修复②（P0·要求 b）：TTS 音频投喂时钟锚点——[consumeTtsStickyReset]
+            // 据此判定 ttsPlaybackActive 是否粘滞（超 [TTS_STICKY_RESET_MS] 无投喂
+            // 仍声称出声 → 强制复位，保证粘滞必然有界）
+            lastTtsAudioFedElapsedMs = SystemClock.elapsedRealtime()
             audioPlayer.enqueueAudio(decoded)
         }
     }
@@ -1553,6 +1629,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val echoRisk = ttsPlaybackActive ||
             (gateStartMs - lastTtsPlaybackEndElapsed < TTS_ECHO_DECAY_MS)
         listenGate.onListeningStart(gateStartMs, echoRisk)
+        // v2.5.2 修复②（P0）：新聆听会话启动 → 复位播放先验静音反证看门狗
+        // （会话级状态：suspension 只在本会话生效，不跨会话回摆）
+        resetPlaybackPriorSilenceWatch()
         // 秒续说上调宽限（v2.3.9.1 端点自适应）：上一轮收尾后 2.5s 内又开始说话，
         // 大概率上句在宽限外被切早了（意犹未尽）→ 抬宽本轮收尾宽限（自适应上浮）
         if (lastEndpointFinalizeElapsed > 0 &&
@@ -2084,8 +2163,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // @Volatile（防 32 位 ART Long 撕裂 + 可见性）；nowMs 用
         // SystemClock.elapsedRealtime() 与帧循环（listenGate.process 注入时钟）
         // 同钟，避免与可回拨的 System.currentTimeMillis 混钟导致窗口误判。
+        // v2.5.2 修复②（P0·要求 a「无真实音乐播放时绝不进入该提示与拦截」）：
+        // 守卫增加「真实音频正证据」门禁 [listenGate.playbackGateBlockedLoudFrames]
+        // >0——本会话至少存在「达常规门槛但被播放抬升门槛挡下」的帧（麦克风里
+        // 真实存在播放回声）。误判场景（静音房间/无音频，播放先验为粘滞假象）：
+        // 被挡帧恒 0 → 不吞收尾、不出「音乐播放中」提示，落到下方正常收尾/
+        // 漏判观测链路（真人语音恢复识别）；真·播放场景回声必然产生达阈被挡帧
+        // （>0），v2.5.1 守卫语义不变。先验消费同步换
+        // [isPhoneAudioActiveForListening]（静音反证悬挂时守卫不再拦截）。
         val gateGuardNowMs = SystemClock.elapsedRealtime()
-        if (isPhoneAudioActive() && !isSelfListenBypassed() &&
+        if (isPhoneAudioActiveForListening() && !isSelfListenBypassed() &&
+            listenGate.playbackGateBlockedLoudFrames > 0L &&
             !listenGate.wasGateOpenWithinMs(PSEUDO_ENDPOINT_GUARD_WINDOW_MS, gateGuardNowMs)
         ) {
             if (!listenGate.everOpened) {
@@ -2292,6 +2380,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         //    打断路径 TTS 必然正在出声 → 显式 echoRisk=true，走完整 600ms 回声衰减窗
         //    （v2.3.9.1 的快速放行窗只用于无近期 TTS 的冷启动/唤醒场景，此处不适用）
         listenGate.onListeningStart(SystemClock.elapsedRealtime(), echoRisk = true)
+        // v2.5.2 修复②（P0）：打断后立即重新聆听 = 新会话，复位静音反证看门狗
+        resetPlaybackPriorSilenceWatch()
         _deviceState.value = DeviceState.LISTENING
         webSocketManager.sendListenStart("auto")
         if (!audioRecorder.isRunning()) {
@@ -2480,10 +2570,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 手机发声中（聚合先验，§4.0）：三个发声源按强弱先验聚合——
      *  ① TTS 缓冲出声（ttsPlaybackActive，强先验：本端已知。状态机互斥下
      *     LISTENING 期的残余存活形态 = tts stop 后缓冲仍在冲刷的尾音窗，恰是
-     *     回声残余需要门控的窗口，§6-R7）；
+     *     回声残余需要门控的窗口，§6-R7；
+     *     v2.5.2 修复②：真实下降沿由 AudioPlayer 自然播完判定（静默窗 600ms）
+     *     发出，尾音窗恢复「短窗」设计语义；再叠加 [consumeTtsStickyReset]
+     *     粘滞看门狗兜底，粘滞必然有界）；
      *  ② 应用内音乐 playState ∈ {PLAYING, LOADING}（强先验，含起播缓冲期——
      *     LOADING 时扬声器尚未出声但即将出声，提前抬门防止起播瞬间的静音帧
-     *     被误判「环境安静」而开门）；
+     *     被误判「环境安静」而开门；v2.5.2 修复②：LOADING 加
+     *     [MUSIC_LOADING_GRACE_MS] 宽限，防 prepared 永不回调时 LOADING 粘滞）；
      *  ③ 外部音乐 isMusicActive（弱先验，200ms 限频的跨进程查询，无法区分
      *     哪个 App 在放，但「有第三方媒体在响」对本门控语义已足够）。
      *
@@ -2493,12 +2587,121 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun isPhoneAudioActive(): Boolean {
         // TTS 出声取 @Volatile ttsPlaybackActive 镜像（isPlayingState 的 collector 维护，
         // 见下方 collector 接线——SharedFlow 无同步 .value，replay 缓存读取不如镜像直白）
-        if (ttsPlaybackActive) return true
+        // v2.5.2 修复②（要求 b）：经粘滞看门狗消费——出声标志超时无投喂则强制复位
+        if (consumeTtsStickyReset(SystemClock.elapsedRealtime())) return true
         val musicState = musicPlayer.playState.value
-        if (musicState == MusicPlayerManager.PlayState.PLAYING ||
-            musicState == MusicPlayerManager.PlayState.LOADING
-        ) return true
+        when (musicState) {
+            MusicPlayerManager.PlayState.PLAYING -> return true
+            MusicPlayerManager.PlayState.LOADING -> {
+                // v2.5.2 修复②（要求 b）：LOADING 只在宽限窗内视作播放中，
+                // 防 prepared 永不回调/网络挂起时 LOADING 粘滞挡住聆听。
+                // 超宽限不改 MusicPlayerManager 状态机（避免扩大改动面），
+                // 仅本先验不再视作播放 + 埋点观测
+                val since = musicLoadingSinceElapsedMs
+                if (since == 0L || SystemClock.elapsedRealtime() - since <= MUSIC_LOADING_GRACE_MS) {
+                    return true
+                }
+                Log.w(TAG, "MUSIC_LOADING_STALE{since_ms=${SystemClock.elapsedRealtime() - since}}（LOADING 超宽限，不再视作播放中）")
+            }
+            else -> { /* IDLE/PAUSED/ERROR 非播放 */ }
+        }
         return isMusicActiveLimited()
+    }
+
+    /**
+     * v2.5.2 修复②（P0·要求 a/c）：聆听语境先验——聚合先验叠加会话级
+     * 「静音反证」悬挂位。仅限聆听门控与伪端点守卫两个消费点；SPEAKING
+     * 打断判定保持原始聚合先验（回声余量语义不受悬挂影响，RCA-2 不回退）。
+     */
+    private fun isPhoneAudioActiveForListening(): Boolean =
+        isPhoneAudioActive() && !playbackPriorSuspended
+
+    /**
+     * v2.5.2 修复②（P0·要求 b「音乐状态加超时自动复位、防粘滞卡死」）：
+     * TTS 粘滞看门狗。ttsPlaybackActive=true 但距最后一次 TTS 音频投喂
+     * （[lastTtsAudioFedElapsedMs]）超过 [TTS_STICKY_RESET_MS] → 判定粘滞，
+     * 强制复位并补齐下降沿语义（lastTtsPlaybackEndElapsed/ttsTailKeepUntilMs
+     * 与 collector 下降沿同口径），返回复位后的 false。
+     * 正常链路下降沿已由 AudioPlayer 自然播完判定发出（播完 600ms 后），
+     * 本看门狗是兜底路径——幂等重复置位无副作用（间隔只会更大）。
+     * @return true = TTS 确实在出声；false = 不出声（含粘滞复位）
+     */
+    private fun consumeTtsStickyReset(nowMs: Long): Boolean {
+        if (!ttsPlaybackActive) return false
+        if (nowMs - lastTtsAudioFedElapsedMs <= TTS_STICKY_RESET_MS) return true
+        // 粘滞复位：补下降沿（幂等）
+        ttsPlaybackActive = false
+        lastTtsPlaybackEndElapsed = nowMs
+        ttsTailKeepUntilMs = nowMs + TTS_TAIL_KEEP_MS
+        Log.w(TAG, "TTS_STICKY_RESET{idle_ms=${nowMs - lastTtsAudioFedElapsedMs}}（出声标志超时自动复位）")
+        return false
+    }
+
+    /**
+     * v2.5.2 修复②（P0·要求 b/c）：会话级「播放先验静音反证」看门狗。
+     *
+     * 反证逻辑：播放先验声称播放中 → 扬声器紧贴麦克风，麦克风必然持续听到
+     * 高于常规开门门槛的声音；若聆听会话内连续 [PLAYBACK_PRIOR_SILENCE_RESET_FRAMES]
+     * （3s）无任何达阈帧、且本会话 [ListenGatePolicy] 从未拦下任何达常规门槛的帧
+     * （playbackGateBlockedLoudFrames==0，即从未见过真实播放回声证据）→
+     * 「播放中」必为误判（v2.5.1 用户实证：未放歌却全程报「音乐播放中」且
+     * 一句都无法识别）。此时置位 [playbackPriorSuspended]，本会话剩余时间
+     * 强制按非播放期门控——恢复正常聆听的全部语义（常规门槛/常规 streak/
+     * VAD 佐证放行/底噪 warmup），伪端点守卫同步放行（消费同一位）。
+     *
+     * 为什么还需此看门狗（已有 AudioPlayer 播完判定 + TTS 粘滞看门狗）：
+     * 覆盖「外部弱先验 isMusicActive 机型级粘滞/第三方应用卡 PLAYING 态」
+     * 这两个本端代码无法根除的误判源——静音反证与真实播放场景物理正交
+     * （真在放歌麦克风必有达阈回声，反证不误触发；真播放期 loud 帧会把
+     * streak 清零、blockedFrames>0 也不会触发悬挂）。
+     *
+     * 「无声」判据：rms < 常规开门门槛（[ListenGatePolicy.currentOpenThresholdRms]
+     * 即 v2.3.13 非播放期门槛，播放抬升量不参与）且 VAD 未检出人声。门槛口径
+     * 不能用播放抬升门槛——误判场景下播放底噪窗以静音初始化，抬升门槛恒等于
+     * 底噪×2.0≈环境噪音，永远判不出「无声」；常规门槛对「环境完全静音」
+     * 的判定足够稳健。
+     *
+     * 线程模型：仅录音帧循环线程调用（与 listenGate.process 同域），
+     * playbackPriorSuspended 跨线程读 → @Volatile。
+     */
+    private fun updatePlaybackPriorSilenceWatch(
+        nowMs: Long,
+        rms: Float,
+        vadActive: Boolean,
+        playbackActive: Boolean,
+        selfListenActive: Boolean
+    ) {
+        if (playbackPriorSuspended) return
+        // 非播放语境/旁路语境：不构成反证，清 streak（悬挂位已置位时直接返回，
+        // 本会话不再回摆，避免门槛抖动）
+        if (!playbackActive || selfListenActive) {
+            playbackPriorSilentStreakFrames = 0
+            return
+        }
+        // 有声即清零：达常规门槛（真实播放必有）或 VAD 检出人声
+        if (vadActive || rms >= listenGate.currentOpenThresholdRms()) {
+            playbackPriorSilentStreakFrames = 0
+            return
+        }
+        playbackPriorSilentStreakFrames++
+        if (playbackPriorSilentStreakFrames >= PLAYBACK_PRIOR_SILENCE_RESET_FRAMES &&
+            listenGate.playbackGateBlockedLoudFrames == 0L
+        ) {
+            playbackPriorSuspended = true
+            playbackPriorSilentStreakFrames = 0
+            Log.i(TAG, "MUSIC_PRIOR_SILENT_RESET{silent_frames=$PLAYBACK_PRIOR_SILENCE_RESET_FRAMES, blocked_frames=0}（播放先验静音反证成立，本会话恢复正常聆听门控）")
+            addLog("🔇 未检测到手机发声，恢复正常聆听")
+        }
+    }
+
+    /**
+     * v2.5.2 修复②（P0）：新聆听会话启动时复位静音反证看门狗（会话级状态）。
+     * 在两处 listenGate.onListeningStart 调用点接线（tryStartListeningInternal /
+     * interruptSpeaking）。
+     */
+    private fun resetPlaybackPriorSilenceWatch() {
+        playbackPriorSuspended = false
+        playbackPriorSilentStreakFrames = 0
     }
 
     /**
