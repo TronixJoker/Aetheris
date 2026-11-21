@@ -338,7 +338,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** 最近一次端点干净收尾时刻（elapsedRealtime）：供「收尾后秒续说→上调宽限」判定 */
     @Volatile
     private var lastEndpointFinalizeElapsed = 0L
-    /** 最近一次 TTS 实际出声结束时刻：供聆听会话启动时的回声风险分级判定 */
+    /**
+     * 最近一次 TTS 实际出声结束时刻（elapsedRealtime）：供聆听会话启动时的
+     * 回声风险分级判定（holdoff）与 [TTS_ECHO_DECAY_MS] 守门起点。
+     * @Volatile（v2.5.1 起既有；v2.5.2 评审建议②补齐注释口径）：写点为主线程
+     * isPlayingState collector 下降沿 + v2.5.2 新增的录音帧循环线程写点
+     * （[consumeTtsStickyReset] 粘滞复位补下降沿），跨线程交错写并防
+     * 32 位 ART Long 撕裂，口径同 [ttsTailKeepUntilMs]。
+     */
     @Volatile
     private var lastTtsPlaybackEndElapsed = 0L
 

@@ -36,10 +36,17 @@ class AudioPlayer {
     private var playJob: Job? = null
 
     /**
-     * v2.5.2 修复②（P0）自然播完判定状态（仅 playJob IO 线程读写，无锁）：
-     *  - [lastAudioActivityElapsedMs]：最后一次向 AudioTrack 写入数据的时刻（elapsedRealtime）；
+     * v2.5.2 修复②（P0）自然播完判定状态：
+     *  - [lastAudioActivityElapsedMs]：最后一次向 AudioTrack 写入数据的时刻（elapsedRealtime）。
+     *    写点不止 playJob IO 线程：[start]/[stopAndClear]/[resumePlayback]/
+     *    [resetForNewPlayback]/[stop] 均由调用方线程写入（[ensureTrackPlayingForFeed]
+     *    仅在 playJob 写循环内调用），读点在 playJob IO 线程——跨线程访问，
+     *    @Volatile（v2.5.2 评审建议①补充）保证可见性并防 32 位 ART Long 撕裂，
+     *    口径同 MainViewModel.ttsTailKeepUntilMs；原「仅 playJob IO 线程读写」的
+     *    注释与事实不符，一并修正（零逻辑变更）；
      *  - [drainIdleEmitted]：当前静默窗是否已按「自然播完」发过 false（防重复发）。
      */
+    @Volatile
     private var lastAudioActivityElapsedMs = 0L
     private var drainIdleEmitted = false
 
