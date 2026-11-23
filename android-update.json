@@ -5,5 +5,5 @@
  "downloadUrlArm32": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.2-arm32.apk",
  "sha256": "5ad6664be5cac8a231dfa9ec5ad07a5bb1337e3134fd026441c4a359534bd186",
  "sha256Arm32": "d9ae6841a52b7c252806b83bd4adbe839e7b0934d5e1177dce5821a99c9d1bb0",
- "changelog": "v2.5.2 更新\n\n【本次修复：不再误报「音乐播放中」，AI 说完话立即能听懂你】\n针对「AI 播报结束后 APP 误报『音乐播放中』、说什么都识别不了」的严重问题做了三层系统性修复：\n- 误报彻底根除：AI 播报自然结束或长时间无声音输出时，播放状态自动复位，不再粘滞在「音乐播放中」\n- 说完立即恢复识别：AI 每次播报结束后马上恢复聆听，真人人声整句都能听清，不再被播放门控挡下\n- 极端情况自动兜底：即使遇到网络卡住、机型特性导致的状态误判，也会在数秒内自动恢复正常聆听识别\n\n【更新弹窗更好用了】\n- 更新说明过长时，弹窗内容可上下滚动查看完整内容，不再被截断\n\n【全新桌面图标】\n- 桌面图标换上全新黑白芯片造型（自适应图标），APP 名称与 AI 形象不变\n\n【继续保留】\n- v2.5.1 全部功能与修复：自己的声音不再打断输出、用自己的声音唱歌、识别手机的声音等\n- 应用内更新提醒机制不变\n\n【更新提醒】\n- 落后 3 个版本及以上：启动必弹更新提醒（同一次运行只弹一次）\n- 遇到新版已修复的问题：立即弹出更新建议（同一运行至多一次）\n\n如果 APP 内更新下载失败，请用手机浏览器打开对应直链下载安装：\narm64（多数手机）: https://gh-proxy.com/https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.2-arm64.apk\narm32（老设备）: https://gh-proxy.com/https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.2-arm32.apk"
+ "changelog": "v2.5.2 更新\n\n- 未放歌不再误报「音乐播放中」，AI 播报结束后立即恢复聆听识别\n- 更新弹窗长说明限高可滚动、按钮不再被截断\n- 全新黑白芯片桌面图标（APP 名称与 AI 形象不变）\n\n提示：本弹窗由旧版本渲染、暂不支持滚动；升级到 2.5.2 后即可完整查看更新说明"
 }
