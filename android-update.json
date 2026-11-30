@@ -1,9 +1,9 @@
 {
- "versionCode": 129,
- "versionName": "2.5.2",
- "downloadUrl": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.2-arm64.apk",
- "downloadUrlArm32": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.2-arm32.apk",
- "sha256": "5ad6664be5cac8a231dfa9ec5ad07a5bb1337e3134fd026441c4a359534bd186",
- "sha256Arm32": "d9ae6841a52b7c252806b83bd4adbe839e7b0934d5e1177dce5821a99c9d1bb0",
- "changelog": "v2.5.2 更新\n\n- 未放歌不再误报「音乐播放中」，AI 播报结束后立即恢复聆听识别\n- 更新弹窗长说明限高可滚动、按钮不再被截断\n- 全新黑白芯片桌面图标（APP 名称与 AI 形象不变）\n\n提示：本弹窗由旧版本渲染、暂不支持滚动；升级到 2.5.2 后即可完整查看更新说明"
+ "versionCode": 130,
+ "versionName": "2.5.3",
+ "downloadUrl": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.3-arm64.apk",
+ "downloadUrlArm32": "https://raw.githubusercontent.com/TronixJoker/Aetheris/main/Aetheris-v2.5.3-arm32.apk",
+ "sha256": "b69febde93c83bcf3edd66dddf4f2f27a484dce66cb310f9603f6f9f1e3bea38",
+ "sha256Arm32": "d09f5ebc213424fa4984e7bf952a4268b66d7caeab6a82c860dd5fd9a6145361",
+ "changelog": "v2.5.3 更新\n\n- 新增：AI 可直接调用您添加的自定义 API，管理页可删除\n- 新闻切必应源，天气/股票/音乐失败自动换备源更稳定\n- 搜索降级源限时 4 秒，无结果更快响应\n\n提示：本弹窗由旧版本渲染、暂不支持滚动；升级到 2.5.3 后即可完整查看更新说明"
 }
