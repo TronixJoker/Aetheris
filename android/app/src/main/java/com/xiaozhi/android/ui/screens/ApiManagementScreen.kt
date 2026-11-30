@@ -113,7 +113,9 @@ fun ApiManagementScreen(
             item {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "内置 API（系统调用，可改地址不可删除）",
+                    // 文案纠偏（④）：内置 API 是功能数据源地址（改地址≠新增 AI 工具），
+                    // 与下方自定义区（新增 AI 工具）明确区分，避免「改了内置地址 AI 就会调用」的误解
+                    "内置 API（功能数据源地址，可改不可删）",
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp,
                     color = MaterialTheme.colorScheme.primary
@@ -208,7 +210,8 @@ fun ApiManagementScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "自定义 API（可添加）",
+                        // 文案纠偏（④）：明确自定义 API 的定位（AI 可调用的工具），非数据源地址
+                        "自定义 API（可增删，保存后作为 AI 可调用的语音工具）",
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.primary
@@ -232,7 +235,8 @@ fun ApiManagementScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            "暂无自定义 API，点右上角 + 添加",
+                            // 文案纠偏（④）：明确「保存后即宣告给 AI」，对齐用户预期
+                            "暂无自定义 API，点右上角 + 添加，保存后自动作为工具宣告给 AI 语音调用",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -258,6 +262,22 @@ fun ApiManagementScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            // P1 修复③：补齐删除入口——removeCustomApi 此前无任何 UI 调用方，
+                            // 用户误加的配置无法移除（仅能靠清数据）
+                            IconButton(onClick = {
+                                scope.launch {
+                                    ConfigManager(context).removeCustomApi(index)
+                                    customApis.clear()
+                                    customApis.addAll(ConfigManager(context).getCustomApis())
+                                    snackbarHostState.showSnackbar("已删除：${api.name}（下次宣告后 AI 不再调用）")
+                                }
+                            }) {
+                                Icon(
+                                    Icons.Filled.Delete,
+                                    contentDescription = "删除",
+                                    tint = MaterialTheme.colorScheme.error
                                 )
                             }
                         }
@@ -301,6 +321,8 @@ fun ApiManagementScreen(
                         value = newUrl,
                         onValueChange = { newUrl = it },
                         label = { Text("API 地址") },
+                        // P1 修复②配套：提示 {query} 占位符用法（命中则替换为查询内容，未命中则自动追加 query 参数）
+                        supportingText = { Text("支持 {query} 占位符，如：https://api.example.com/search?q={query}") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
@@ -314,7 +336,7 @@ fun ApiManagementScreen(
                                 ConfigManager(context).addCustomApi(newName, newUrl)
                                 customApis.clear()
                                 customApis.addAll(ConfigManager(context).getCustomApis())
-                                snackbarHostState.showSnackbar("已添加：$newName")
+                                snackbarHostState.showSnackbar("已添加：$newName（AI 可语音调用）")
                             }
                             showAddDialog = false
                         }

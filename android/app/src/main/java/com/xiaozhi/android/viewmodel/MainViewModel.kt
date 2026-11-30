@@ -30,6 +30,7 @@ import com.xiaozhi.android.audio.XiaozhiForegroundService
 import com.xiaozhi.android.config.ConfigManager
 import com.xiaozhi.android.control.ApiService
 import com.xiaozhi.android.control.CommandExecutor
+import com.xiaozhi.android.control.CustomApiTools
 import com.xiaozhi.android.control.LyricKit
 import com.xiaozhi.android.control.NeteaseSong
 import com.xiaozhi.android.model.DeviceState
@@ -119,6 +120,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val configManager = ConfigManager(application)
     val activationService = ActivationService(configManager)
+
+    // P1 修复①（customApis 接入宣告链）：预热自定义 API 缓存。
+    // tools/list 宣告路径（handleMcpMessage，主线程）走 ConfigManager.getCustomApisSnapshot()
+    // 只读内存快照、零 DataStore IO；此处冷启动异步预热一次，保证首个会话宣告前缓存已加载。
+    // 管理页后续增删走 suspend 写路径同步刷新缓存，快照天然新鲜。
+    init {
+        viewModelScope.launch { configManager.getCustomApis() }
+    }
+
     val webSocketManager = WebSocketManager()
     private val audioRecorder = AudioRecorder(application)
 
@@ -1017,7 +1027,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         put("version", "1.1.0")
                     })
                 }
-                "tools/list" -> buildJsonObject {
+                "tools/list" -> {
+                    // P1 修复①（根因报告 R1）：动态注入用户自定义 API 为 MCP 工具。
+                    // 此前 tools/list 为纯静态 18 工具，用户在管理页添加的自定义 API 从未
+                    // 宣告给服务端 LLM（LLM 无从调用）。现于静态工具后追加 custom_* 条目，
+                    // 使 AI 可感知并可触发；执行链见 CommandExecutor 的 custom 分支。
+                    // 宣告走内存快照（getCustomApisSnapshot），主线程零 DataStore IO。
+                    val customApis = configManager.getCustomApisSnapshot()
+                    val customEntries = CustomApiTools.buildToolEntries(
+                        customApis.map { CustomApiTools.CustomApiSource(it.name, it.url) }
+                    )
+                    // 观测锚点（⑤）：服务端侧决策问题（R3）定位依赖——
+                    // 对照 logcat 中 MCP_TOOLS_LIST 与 MCP_TOOL_CALL 可判定宣告/触发断点
+                    Log.i(TAG, "MCP_TOOLS_LIST builtin=18 custom=${customEntries.size} total=${18 + customEntries.size}")
+                    buildJsonObject {
                     put("tools", buildJsonArray {
                         add(buildJsonObject {
                             put("name", "get_weather")
@@ -1226,7 +1249,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 put("required", buildJsonArray { add("page") })
                             })
                         })
+                        // P1 修复①：追加动态注入的自定义 API 工具条目（空配置时为空列表，不追加）
+                        customEntries.forEach { add(it) }
                     })
+                    }
                 }
                 "tools/call" -> {
                     // 执行工具调用
@@ -1243,6 +1269,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     Log.i(TAG, "Tool call: $toolName, args=$arguments")
+                    // 观测锚点（⑤）：MCP_ 前缀统一口径——与 tools/list 侧 MCP_TOOLS_LIST 对照，
+                    // 可判定「服务端是否真的下发了 tool call」（R3 服务端决策问题的分界锚）
+                    Log.i(TAG, "MCP_TOOL_CALL name=$toolName")
                     addLog("🔧 执行命令: $toolName")
 
                     // 拦截 sing_song（「用自己的声音唱歌」v2.4.0，方案 §3.1/§5）：
@@ -1329,6 +1358,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 if (musicInfo != null) {
                                     addLog("▶️ 播放: ${musicInfo.name} - ${musicInfo.artist}")
+                                    // P1-E（内置API迭代⑦）：网易云外链源播放失败「一跳降级」B站源重搜。
+                                    // 挂点选 MainViewModel（play_music 分支）而非 MusicPlayerManager 内部：
+                                    // audio 层零依赖 control 包，播放器内做降级重搜需反向依赖
+                                    // CommandExecutor 破坏分层；清唱取词（sing_song）只搜词不触发
+                                    // musicPlayer.play()，监听 MediaPlayer onError 不会误入清唱路径。
+                                    // 一跳语义：降级仅走 B站单通道（searchBilibiliMusicForPlay，无网易云
+                                    // 兜底）；回调「取走即清空」由播放器保证，降级播放再失败不再降级。
+                                    if (musicInfo.playUrl.contains("music.163.com")) {
+                                        musicPlayer.onPlayErrorOnce = {
+                                            viewModelScope.launch {
+                                                Log.i(TAG, "API_NETEASE_FALLBACK trigger=play_error query=$musicQuery")
+                                                // 清唱互斥复用（与主链路同口径）：错误回调延迟到达期间
+                                                // 用户已改口清唱 → 降级让位，避免与演唱指令叠播
+                                                if (lastSingTriggerAtMs > playRequestedAt) {
+                                                    Log.i(TAG, "API_NETEASE_FALLBACK aborted reason=sing_guard")
+                                                    return@launch
+                                                }
+                                                addLog("⚠️ 网易云源播放失败，尝试B站源")
+                                                val fallback = commandExecutor.searchBilibiliMusicForPlay(musicQuery)
+                                                // 二次复查：B站重搜（网络耗时）期间清唱触发 → 同样让位
+                                                if (fallback != null && lastSingTriggerAtMs <= playRequestedAt) {
+                                                    musicPlayer.play(fallback.playUrl, fallback.name, fallback.artist, fallback.headers)
+                                                    webSocketManager.sendSystemText("网易云源播放失败，已切换B站源播放《${fallback.name}》")
+                                                    // 与主链路同口径：best-effort 抓词挂载，不阻塞播放
+                                                    fetchAndAttachLyrics(fallback.name, fallback.artist)
+                                                } else if (fallback == null) {
+                                                    addLog("⚠️ B站源也未找到可播放曲目")
+                                                    webSocketManager.sendSystemText("网易云与B站源均未找到可播放的《$musicQuery》")
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        // 非网易云源（B站直出）：清空残留回调，防上一次请求的旧降级误触发
+                                        musicPlayer.onPlayErrorOnce = null
+                                    }
                                     musicPlayer.play(musicInfo.playUrl, musicInfo.name, musicInfo.artist, musicInfo.headers)
                                     webSocketManager.sendSystemText("正在播放：${musicInfo.name}，歌手：${musicInfo.artist}")
                                     // v2.5.0 §4.3：起播即异步 best-effort 抓 LRC 挂载到

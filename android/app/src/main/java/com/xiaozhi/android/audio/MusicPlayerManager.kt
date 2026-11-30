@@ -77,6 +77,16 @@ class MusicPlayerManager {
     @Volatile private var lyricsSongKey: String? = null
 
     /**
+     * P1-E（内置API迭代⑦）：一次性播放错误回调——由调用方（MainViewModel play_music
+     * 分支）在起播前按源设置（仅网易云外链源设置），MediaPlayer onError 触发时取走
+     * 执行一次，「取走即清空」由播放器保证，天然防循环降级。
+     * audio 层不感知降级策略（不依赖 control 包），仅透传错误事件；
+     * 未设置/已清空时行为不变（仅置 ERROR 态）。
+     */
+    @Volatile
+    var onPlayErrorOnce: (() -> Unit)? = null
+
+    /**
      * 播放音乐
      * @param url 播放URL
      * @param songName 歌曲名
@@ -154,6 +164,10 @@ class MusicPlayerManager {
                         _playState.value = PlayState.ERROR
                         _currentSong.value = null
                         _currentArtist.value = null
+                        // P1-E：错误事件透传给调用方的一次性回调（取走即清空，只触发一次）
+                        val callback = onPlayErrorOnce
+                        onPlayErrorOnce = null
+                        callback?.invoke()
                         true
                     }
                     prepareAsync()

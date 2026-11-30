@@ -32,6 +32,49 @@ class ApiService {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
+
+        /**
+         * P0-A（内置API迭代①）：wttr.in 天气请求专用 UA。
+         * 巡检实测（2026-11-25）：全局 Mozilla UA → 200 HTML（解析失效）；okhttp 口径 → 200 text/plain。
+         * 仅经 getWeather 的 extraHeaders 覆盖，全局请求头不变。
+         */
+        private const val UA_OKHTTP = "okhttp/4.9.3"
+
+        /**
+         * P0-B（内置API迭代②）：B站免登录指纹接口（巡检实测 200，响应含 data.b_3/b_4）。
+         * 由 [BiliCookieProvider] 经传入的 httpGet 闭包调用。
+         * 🟡复审清理（P0 批）：spi URL 单一事实源——BiliCookieProvider 内部同样引用本常量，
+         * 不再双处硬编码；故可见性从 private 放开（类内 const，同包可见）。
+         */
+        const val BILI_FINGER_SPI_URL = "https://api.bilibili.com/x/frontend/finger/spi"
+
+        /**
+         * P1-D（内置API迭代④）：腾讯行情备源端点（新浪 403 时自动切换）。
+         * 免登录、机房实测 200；按方案约束以代码常量存在，不新增管理页条目。
+         */
+        private const val TENCENT_STOCK_URL = "https://qt.gtimg.cn/q="
+
+        /**
+         * P2-C（内置API迭代⑤）：百度类请求统一 Referer。
+         * 依据巡检报告实测口径（反直觉）：`www.baidu.com/s?wd=` 裸请求 → 302 安全验证页；
+         * App 同款 UA + `Referer: https://cn.bing.com/` → 200 完整结果页（2026-11-25 实测，
+         * 为唯一有过「200 正常结果页」记录的口径，运维差异复测 B3/B4/B5 口径均无更优证据）。
+         * 运维真机复测若确认百度自 Referer（https://www.baidu.com/）同样有效，再换用更自然的值。
+         */
+        private const val BAIDU_REFERER = "https://cn.bing.com/"
+
+        /**
+         * P2-G（内置API迭代⑥）：DDG/维基备源专用短超时客户端（connect/read 均 4s）。
+         * multiSearch 已是「必应成功即 cancel」结构，仅必应失败时 DDG/维基各挂满
+         * 10s 超时拖慢整体——本客户端将单源耗时封顶 4s（验收：必应失败场景 ≤6s）。
+         */
+        private val fastClient = OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .build()
+
+        /** P2-G：DDG/维基调用限时（与 fastClient 口径一致，走 httpGet timeoutMs 入参） */
+        private const val PROXY_ONLY_SOURCE_TIMEOUT_MS = 4000L
     }
 
     // ==================== 通用 HTTP 请求工具 ====================
@@ -45,10 +88,22 @@ class ApiService {
             .build()
     }
 
-    private suspend fun httpGet(url: String, extraHeaders: Map<String, String> = emptyMap()): String {
+    /**
+     * 通用 GET。P2-G 增加可选限时参数：timeoutMs 非空时改用 [fastClient]
+     * （connect/read 均 4s），适用于国内直连不可达的备源（DDG/维基），
+     * 失败即空、不拖慢多源合并主流程；默认 null 走全局 client，现有调用点零改动。
+     * 说明：按方案「明确不做」清单，DDG/维基不新增开关功能、不做按源熔断
+     * （引入状态管理，留待后续迭代评估）。
+     */
+    private suspend fun httpGet(
+        url: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        timeoutMs: Long? = null
+    ): String {
+        val effectiveClient = if (timeoutMs != null) fastClient else client
         return withContext(Dispatchers.IO) {
             try {
-                val response = client.newCall(buildRequest(url, extraHeaders)).execute()
+                val response = effectiveClient.newCall(buildRequest(url, extraHeaders)).execute()
                 if (!response.isSuccessful) {
                     Log.w(TAG, "HTTP ${response.code} from $url")
                     return@withContext ""
@@ -68,7 +123,8 @@ class ApiService {
         return withContext(Dispatchers.IO) {
             try {
                 val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.SEARCH_DUCKDUCKGO)}${URLEncoder.encode(query, "UTF-8")}"
-                val html = httpGet(url)
+                // P2-G（内置API迭代⑥）：国内直连不可达的备源限 4s——失败即空，不拖慢 multiSearch
+                val html = httpGet(url, timeoutMs = PROXY_ONLY_SOURCE_TIMEOUT_MS)
                 if (html.isBlank()) return@withContext ""
 
                 val doc = Jsoup.parse(html)
@@ -133,7 +189,7 @@ class ApiService {
                 val searchUrl = wikiApi +
                     "action=query&list=search&srsearch=${URLEncoder.encode(query, "UTF-8")}" +
                     "&format=json&srlimit=1&utf8=1"
-                val searchBody = httpGet(searchUrl)
+                val searchBody = httpGet(searchUrl, timeoutMs = PROXY_ONLY_SOURCE_TIMEOUT_MS)
                 if (searchBody.isBlank()) return@withContext ""
 
                 // 解析搜索结果获取标题
@@ -145,7 +201,7 @@ class ApiService {
                 val extractUrl = wikiApi +
                     "action=query&prop=extracts&exintro=true&explaintext=true" +
                     "&titles=${URLEncoder.encode(title, "UTF-8")}&format=json&utf8=1"
-                val extractBody = httpGet(extractUrl)
+                val extractBody = httpGet(extractUrl, timeoutMs = PROXY_ONLY_SOURCE_TIMEOUT_MS)
                 if (extractBody.isBlank()) return@withContext ""
 
                 // 提取 extract 内容（纯文本摘要）
@@ -185,17 +241,51 @@ class ApiService {
 
                 val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.STOCK)}${codes.joinToString(",")}"
                 val body = httpGet(url, mapOf("Referer" to "https://finance.sina.com.cn"))
-                if (body.isBlank()) return@withContext "未获取到股票行情"
 
                 val lines = body.split("\n").filter { it.contains("=") }
                 val results = lines.mapNotNull { line ->
                     parseSinaStockLine(line)
                 }
-                if (results.isEmpty()) "未找到股票：$query" else results.joinToString("\n")
+                if (results.isNotEmpty()) return@withContext results.joinToString("\n")
+
+                // P1-D（内置API迭代④）：新浪行情失败自动切腾讯备源（不新增管理页条目，
+                // 备源以代码常量存在）。触发条件：新浪空响应（403/风控，机房实测口径）或
+                // 解析不出有效条目。观测锚点 API_STOCK_FAILOVER。
+                Log.i(TAG, "API_STOCK_FAILOVER from=sina to=tencent trigger=${if (body.isBlank()) "empty_body" else "parse_empty"}")
+                val failoverResult = queryTencentStock(codes)
+                if (failoverResult.isNotBlank()) return@withContext failoverResult
+
+                if (body.isBlank()) "未获取到股票行情" else "未找到股票：$query"
             } catch (e: Exception) {
                 Log.e(TAG, "Stock query failed: ${e.message}")
                 "查询股票失败"
             }
+        }
+    }
+
+    /**
+     * 腾讯行情备源查询（P1-D，内置API迭代④）。
+     * 端点 `https://qt.gtimg.cn/q=`（免登录，机房实测 200；字段口径见
+     * [HtmlParsers.parseTencentStockLine]）。腾讯源仅支持 sh/sz 前缀的场内标的，
+     * 新浪 fu_ 基金前缀无对应，直接跳过。
+     * @return 行情文本（多标的换行拼接），全部失败返回空串（调用方回落原失败文案）
+     */
+    private suspend fun queryTencentStock(codes: List<String>): String {
+        val supported = codes.filter { it.startsWith("sh") || it.startsWith("sz") }
+        if (supported.isEmpty()) return ""
+        return try {
+            val url = TENCENT_STOCK_URL + supported.joinToString(",")
+            val body = httpGet(url)
+            if (body.isBlank()) {
+                Log.i(TAG, "API_STOCK_FAILOVER result=empty")
+                return ""
+            }
+            val results = body.split("\n").mapNotNull { HtmlParsers.parseTencentStockLine(it) }
+            Log.i(TAG, "API_STOCK_FAILOVER result=ok items=${results.size}")
+            results.joinToString("\n")
+        } catch (e: Exception) {
+            Log.i(TAG, "API_STOCK_FAILOVER result=exception err=${e.message?.take(60)}")
+            ""
         }
     }
 
@@ -361,8 +451,21 @@ class ApiService {
             try {
                 // wttr.in 免费天气 API，返回简洁文本格式
                 val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.WEATHER)}${URLEncoder.encode(city, "UTF-8")}?format=%l:+%c+%t+%h+%w+%p&lang=zh"
-                val body = httpGet(url)
-                if (body.isNotBlank() && !body.contains("ERROR") && !body.contains("Unknown")) {
+                // P0-A（内置API迭代①）：wttr.in 按请求 UA 分流响应形态——App 全局 Mozilla UA
+                // 实测返回 HTML 页（文本解析失效）；okhttp/4.9.3 实测 200 + text/plain。
+                // 此处经 extraHeaders 单独覆盖 UA（Request.Builder.header 为替换语义），
+                // 不动全局 buildRequest 口径。观测锚点 API_WEATHER_UA。
+                val body = httpGet(url, mapOf("User-Agent" to UA_OKHTTP))
+                // P0-A 防御性补强：响应若为 HTML（UA 策略被服务端再次调整时），直接判失败
+                // 走百度 fallback——防止把网页原文当天气播报给用户。
+                val isHtml = body.contains("<html", ignoreCase = true) ||
+                    body.contains("<!DOCTYPE", ignoreCase = true)
+                Log.i(TAG, "API_WEATHER_UA result=${when {
+                    isHtml -> "html_fallback"
+                    body.isBlank() -> "empty"
+                    else -> "ok"
+                }} len=${body.length}")
+                if (!isHtml && body.isNotBlank() && !body.contains("ERROR") && !body.contains("Unknown")) {
                     "【天气】$body"
                 } else {
                     // 备用：尝试中文天气数据
@@ -379,8 +482,23 @@ class ApiService {
         return try {
             // 备用方案：百度搜索天气 HTML 抓取
             val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.WEATHER_FALLBACK)}${URLEncoder.encode("$city 天气", "UTF-8")}"
-            val html = httpGet(url)
+            // P2-C（内置API迭代⑤）：百度类请求统一 Referer。实测口径反直觉——
+            // 带 `Referer: https://cn.bing.com/` 可过百度风控（巡检报告实测：裸请求
+            // 302 安全验证页，带该 Referer 200 完整结果页）。常量注释保留依据；
+            // 运维真机复测若确认百度自 Referer（https://www.baidu.com/）同样有效
+            // 则改用更自然的值。
+            val html = httpGet(url, mapOf("Referer" to BAIDU_REFERER))
             if (html.isBlank()) return ""
+
+            // 运维差异复测提示（2026-11-26）：百度出口信誉主导，Referer 常量维持不变，但
+            // 「HTTP 200 ≠ 成功」——风控壳页（wappass/passport 图形验证跳转）也是 200，
+            // 2MB 壳页无结果容器、含 wappass 风控 JS。显式识别风控页特征判失败，
+            // 避免把验证页当天气卡片解析（解析结果为空同理按失败处理，走原失败语义）。
+            // 观测锚点 BAIDU_RISKPAGE（Logging only）。
+            if (HtmlParsers.isBaiduRiskPage(html)) {
+                Log.w(TAG, "BAIDU_RISKPAGE reason=wappass_shell url=baidu_weather_fallback")
+                return ""
+            }
 
             val doc = Jsoup.parse(html)
             // 百度天气卡片通常在 class="op_weather4_two49" 等容器中
@@ -431,40 +549,38 @@ class ApiService {
         }
     }
 
-    // ==================== 7. 新闻聚合（百度新闻 HTML 抓取） ====================
+    // ==================== 7. 新闻聚合（必应新闻 HTML 抓取，P1-C 换源） ====================
 
     /**
-     * 获取最新新闻。使用百度新闻搜索热点。
+     * 获取最新新闻（P1-C，内置API迭代③）。
+     *
+     * 背景与依据：百度新闻端点 `news.baidu.com/ns` 已废弃（巡检实测 301→error.html，
+     * 解析必失效），默认源切至 cn.bing.com/news/search（与主搜索同域、同 Referer 口径，
+     * 国内直连可达）。解析下沉 [HtmlParsers.parseBingNewsResults]（纯函数可单测）。
+     * 观测锚点 API_NEWS_SOURCE：记录实际命中源与条目数。
+     *
+     * 注：原「&tn=newsdy&from=news」为百度参数，随换源一并移除；空串返回口径不变
+     * （由 CommandExecutor 包装层转「暂未获取到新闻」）。
      */
     suspend fun getNews(query: String = ""): String {
         return withContext(Dispatchers.IO) {
             try {
                 val keyword = if (query.isBlank()) "今日热点新闻" else query
-                val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.NEWS)}${URLEncoder.encode(keyword, "UTF-8")}&tn=newsdy&from=news"
-                val html = httpGet(url)
-                if (html.isBlank()) return@withContext ""
-
-                val doc = Jsoup.parse(html)
-                // 百度新闻搜索结果标题
-                val titles = doc.select("h3.c-title a, .result-op h3 a, a.news-link-font_1")
-                    .map { it.text().trim() }
-                    .filter { it.length > 5 }
-                    .take(5)
-
-                if (titles.isEmpty()) {
-                    // 备用选择器
-                    val altTitles = doc.select("a[href]")
-                        .map { it.text().trim() }
-                        .filter { it.length > 10 && !it.contains("百度") }
-                        .take(5)
-                    if (altTitles.isEmpty()) return@withContext "暂未获取到新闻"
-                    "【新闻】\n${altTitles.joinToString("\n")}"
-                } else {
-                    "【新闻】\n${titles.joinToString("\n")}"
+                val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.NEWS)}${URLEncoder.encode(keyword, "UTF-8")}"
+                // Referer 与 searchBing 同口径（必应主搜索已验证可用）
+                val html = httpGet(url, mapOf("Referer" to "https://cn.bing.com/"))
+                if (html.isBlank()) {
+                    Log.i(TAG, "API_NEWS_SOURCE source=bing items=0 reason=empty_body")
+                    return@withContext ""
                 }
+                val titles = HtmlParsers.parseBingNewsResults(html)
+                Log.i(TAG, "API_NEWS_SOURCE source=bing items=${titles.size}")
+                if (titles.isEmpty()) return@withContext ""
+                "【新闻】\n${titles.joinToString("\n")}"
             } catch (e: Exception) {
                 Log.e(TAG, "News fetch failed: ${e.message}")
-                "获取新闻失败"
+                Log.i(TAG, "API_NEWS_SOURCE source=bing items=0 reason=exception")
+                ""
             }
         }
     }
@@ -591,8 +707,12 @@ class ApiService {
      * 流程：搜索视频 → 取 bvid → 查 cid → 查 playurl(DASH) → 取音频流URL
      * 优化：使用普通搜索接口（非 wbi，避免风控）；关键词追加"音乐"提高命中率；
      * 标题解析兼容 《》、- 、多种格式。
+     *
+     * P1-E（内置API迭代⑦）：可见性 private→public——供 CommandExecutor 的
+     * searchBilibiliMusicForPlay 包装（播放失败「一跳降级」专用通道），
+     * 降级链路仅走本方法、不含网易云兜底，保证无循环回退。
      */
-    private suspend fun searchMusicBilibili(query: String): MusicInfo? {
+    suspend fun searchMusicBilibili(query: String): MusicInfo? {
         return withContext(Dispatchers.IO) {
             try {
                 data class BiliVideo(val bvid: String, val title: String)
@@ -726,18 +846,48 @@ class ApiService {
     private suspend fun getBilibiliAudioStream(bvid: String): String? {
         return withContext(Dispatchers.IO) {
             try {
-                // Step 1: 通过 bvid 获取 cid
-                val viewUrl = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.BILIBILI_VIEW)}$bvid"
-                val viewBody = httpGet(viewUrl, mapOf("Referer" to "https://www.bilibili.com"))
-                if (viewBody.isBlank()) return@withContext null
-                val cidRegex = Regex(""""cid"\s*:\s*(\d+)""")
-                val cidMatch = cidRegex.find(viewBody) ?: return@withContext null
-                val cid = cidMatch.groupValues[1]
+                // P0-B（内置API迭代②）：view/playurl 免登录 buvid3 Cookie 防风控。
+                // 机房同 IP 实测「无 Cookie → 412，带 buvid3 → 200」。spi 失败时 cookie
+                // 为 null → 无 Cookie 直发（静默降级=现状语义）。搜索接口与音频 CDN
+                // 不注入（不动已验证链路）。观测锚点 API_BILI_BUVID。
+                val refererHeaders = mapOf("Referer" to "https://www.bilibili.com")
+                // 🟡复审清理：闭包改用传入的 url 参数（BiliCookieProvider 内统一引用
+                // ApiService.BILI_FINGER_SPI_URL），URL 单一事实源，本类不再散布字面量
+                val cookie = BiliCookieProvider.getCookie { url ->
+                    httpGet(url, refererHeaders)
+                }
+                val viewHeaders = cookie?.let {
+                    refererHeaders + mapOf("Cookie" to it)
+                } ?: refererHeaders
 
-                // Step 2: 获取播放地址（DASH 格式）
+                // Step 1: 通过 bvid 获取 cid（view 无有效响应/风控页均提取不到 cid 时，
+                // 强制刷新 buvid3 后重试一次——412 重试路径；仍失败按现状返回 null）
+                val cidRegex = Regex(""""cid"\s*:\s*(\d+)""")
+                val viewUrl = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.BILIBILI_VIEW)}$bvid"
+                var viewBody = httpGet(viewUrl, viewHeaders)
+                var cidMatch = cidRegex.find(viewBody)
+                if (cidMatch == null) {
+                    Log.w(TAG, "API_BILI_BUVID result=refresh_retry reason=cid_extract_failed bvid=$bvid")
+                    val freshCookie = BiliCookieProvider.getCookie(forceRefresh = true) { url ->
+                        httpGet(url, refererHeaders)
+                    }
+                    viewBody = httpGet(viewUrl, freshCookie?.let {
+                        refererHeaders + mapOf("Cookie" to it)
+                    } ?: refererHeaders)
+                    cidMatch = cidRegex.find(viewBody)
+                }
+                val cid = cidMatch?.groupValues?.get(1) ?: return@withContext null
+
+                // Step 2: 获取播放地址（DASH 格式，P0-B：playurl 与 view 同口径注入 Cookie；
+                // 若 Step 1 走了刷新路径，cookie 缓存已被 forceRefresh 更新，直接复用取新值）
                 val playUrl = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.BILIBILI_PLAYURL)}" +
                     "bvid=$bvid&cid=$cid&fnval=16&qn=16"
-                val playBody = httpGet(playUrl, mapOf("Referer" to "https://www.bilibili.com"))
+                val playCookie = BiliCookieProvider.getCookie { url ->
+                    httpGet(url, refererHeaders)
+                }
+                val playBody = httpGet(playUrl, playCookie?.let {
+                    refererHeaders + mapOf("Cookie" to it)
+                } ?: refererHeaders)
                 if (playBody.isBlank()) return@withContext null
 
                 // 解析 DASH audio 列表，取最高码率
@@ -773,30 +923,25 @@ class ApiService {
     private suspend fun searchMusicNetease(query: String): MusicInfo? {
         return withContext(Dispatchers.IO) {
             try {
+                // P1-E（内置API迭代⑦）：limit 1→5 拉一批候选，交纯函数按版权标记选曲——
+                // 优先 fee∈{0,8}（实测外链可播），跳过 fee==1/4（VIP/购买专辑，外链 302
+                // 落 /404 HTML，MediaPlayer 必 onError）；无可播版权候选仍取响应首条
+                // （现状语义不变，交播放层「一跳降级 B站」兜底）。
+                // 解析下沉 [HtmlParsers.pickPreferredNeteaseSong]（结构化解析，可单测）。
                 val url = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.MUSIC_SEARCH)}" +
                     "s=${URLEncoder.encode(query, "UTF-8")}" +
-                    "&type=1&limit=1&offset=0"
+                    "&type=1&limit=5&offset=0"
                 val body = httpGet(url, mapOf("Referer" to "https://music.163.com"))
                 if (body.isBlank()) return@withContext null
 
-                val idRegex = Regex(""""id"\s*:\s*(\d+)""")
-                val nameRegex = Regex(""""name"\s*:\s*"((?:[^"\\]|\\.)*)"""")
-                val artistRegex = Regex(""""artistName"\s*:\s*"([^"]+)"""")
+                val pick = HtmlParsers.pickPreferredNeteaseSong(body) ?: return@withContext null
 
-                val idMatch = idRegex.find(body) ?: return@withContext null
-                val nameMatch = nameRegex.find(body)
-                val artistMatch = artistRegex.find(body)
-
-                val songId = idMatch.groupValues[1].toLong()
-                val songName = nameMatch?.groupValues[1]?.replace("\\\"", "\"") ?: "未知歌曲"
-                val artist = artistMatch?.groupValues[1] ?: "未知歌手"
-
-                val playUrl = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.MUSIC_PLAY)}$songId.mp3"
+                val playUrl = "${ConfigManager.getApiUrlSync(ConfigManager.ApiKey.MUSIC_PLAY)}${pick.id}.mp3"
 
                 MusicInfo(
-                    id = songId,
-                    name = songName,
-                    artist = artist,
+                    id = pick.id,
+                    name = pick.name,
+                    artist = pick.artist,
                     playUrl = playUrl,
                     headers = emptyMap()
                 )

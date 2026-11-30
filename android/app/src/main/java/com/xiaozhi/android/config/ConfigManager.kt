@@ -62,8 +62,11 @@ class ConfigManager(private val context: Context) {
         ),
         NEWS(
             stringPreferencesKey("api_news"),
-            "https://news.baidu.com/ns?word=",
-            "百度新闻搜索 API"
+            // P1-C（内置API迭代③）：百度新闻端点已废弃（巡检实测 301→error.html），
+            // 默认源切必应新闻搜索（与主搜索同域同口径）。存量用户若已持久化旧 URL，
+            // 仍按用户配置走（getNews 已不再追加百度参数，旧端点行为由其自身决定）。
+            "https://cn.bing.com/news/search?q=",
+            "必应新闻搜索 API"
         ),
         STOCK(
             stringPreferencesKey("api_stock"),
@@ -113,12 +116,15 @@ class ConfigManager(private val context: Context) {
         SEARCH_DUCKDUCKGO(
             stringPreferencesKey("api_search_duckduckgo"),
             "https://lite.duckduckgo.com/lite/?q=",
-            "DuckDuckGo 搜索 URL"
+            // P2-G（内置API迭代⑥）：管理页文案标注（纯文案，不加开关功能、
+            // 不新增条目；代码侧已限 4s 失败即空）
+            "DuckDuckGo 搜索 URL（国内直连不可达，代理环境可用）"
         ),
         WIKI(
             stringPreferencesKey("api_wiki"),
             "https://zh.wikipedia.org/w/api.php?",
-            "维基百科 API"
+            // P2-G（内置API迭代⑥）：同上口径标注
+            "维基百科 API（国内直连不可达，代理环境可用）"
         ),
         TRANSLATE(
             stringPreferencesKey("api_translate"),
@@ -355,6 +361,18 @@ class ConfigManager(private val context: Context) {
             current.removeAt(index)
             setCustomApis(current)
         }
+    }
+
+    /**
+     * 同步读取自定义 API 快照（P1 修复①新增，非 suspend）。
+     * 仅当缓存已加载（曾有任何 suspend 读写路径执行过）时返回缓存内容，否则返回空列表；
+     * 不发起 DataStore IO，专供主线程 tools/list 宣告路径（handleMcpMessage）调用。
+     * 缓存新鲜度由 suspend 读写路径维护：管理页增删（addCustomApi/removeCustomApi）
+     * 每次都会刷新 customApisCache；冷启动兜底见 MainViewModel 的 init 预热。
+     */
+    fun getCustomApisSnapshot(): List<CustomApi> {
+        if (!customApisLoaded) return emptyList()
+        return synchronized(customApisCache) { customApisCache.toList() }
     }
 
     suspend fun getWebsocketUrl(): String =

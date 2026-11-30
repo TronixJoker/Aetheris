@@ -7,6 +7,7 @@ import android.provider.AlarmClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.xiaozhi.android.config.ConfigManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -19,9 +20,67 @@ import kotlinx.coroutines.withContext
 class CommandExecutor(private val context: Context) {
     companion object {
         private const val TAG = "CommandExecutor"
+
+        // P1 修复②：自定义 API 请求专用 HTTP 客户端（companion 单例，避免每次调用
+        // 新建连接池；超时口径见 CustomApiTools 常量，防接口无响应挂死回调链）。
+        private val customApiHttpClient = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(java.util.concurrent.TimeUnit.SECONDS.toMillis(CustomApiTools.TIMEOUT_CONNECT_SECONDS), java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(java.util.concurrent.TimeUnit.SECONDS.toMillis(CustomApiTools.TIMEOUT_READ_SECONDS), java.util.concurrent.TimeUnit.MILLISECONDS)
+            .build()
     }
 
     private val apiService = ApiService()
+
+    /**
+     * P1 修复②（根因报告 R1）：执行自定义 API 调用（tools/list 动态注入的 custom_* 工具）。
+     *
+     * 链路：按 slug 反查用户配置（CustomApiTools.findBySlug，与宣告共用同一 slug 函数）→
+     * 构造请求 URL（{query} 占位符替换或追加 query 参数）→ OkHttp GET（5s 连接 / 8s 读取
+     * 超时）→ 响应截断 ≤500 字符 → 交由调用方经 sendSystemText 回灌链路播报。
+     *
+     * 异常兜底：配置缺失 / 网络异常 / 非 2xx 一律返回可播报的失败文案，不抛异常，
+     * 保证 MCP 结果结构始终为 content:[{type:text}]。
+     *
+     * @param toolName 工具名（custom_<slug>）
+     * @param query LLM 下发的请求参数（可选，可空）
+     * @return 供语音播报的结果文案
+     */
+    suspend fun executeCustomApi(toolName: String, query: String): String = withContext(Dispatchers.IO) {
+        val apis = ConfigManager(context).getCustomApis()
+        val matched = CustomApiTools.findBySlug(
+            apis.map { CustomApiTools.CustomApiSource(it.name, it.url) },
+            toolName
+        )
+        if (matched == null) {
+            // 宣告/执行快照不一致的兜底（如配置刚被删除）：明确提示而非静默失败
+            Log.i(TAG, "MCP_CUSTOM_EXEC name=$toolName result=config_missing")
+            return@withContext "未找到自定义接口的配置，可能已被删除或尚未保存，请提醒用户在 API 管理页重新添加"
+        }
+        val requestUrl = CustomApiTools.buildRequestUrl(matched.url, query)
+        Log.i(TAG, "MCP_CUSTOM_EXEC name=$toolName url=${matched.url} query=${query.take(50)}")
+        try {
+            val request = okhttp3.Request.Builder().url(requestUrl).build()
+            customApiHttpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "MCP_CUSTOM_EXEC name=$toolName result=http_${response.code}")
+                    return@withContext "自定义接口「${matched.name}」调用失败：服务返回 ${response.code}"
+                }
+                // 缺陷 C 修复：peekBody 限量缓冲（最多 MAX_PEEK_BODY_BYTES 字节进内存），
+                // 替代 body.string() 的全量读取，防异常/恶意端点返回超大响应导致 OOM；
+                // 读入后再由 truncateResponse 按 ≤500 字截断供播报。
+                val body = response.peekBody(CustomApiTools.MAX_PEEK_BODY_BYTES).string()
+                if (body.isBlank()) {
+                    Log.i(TAG, "MCP_CUSTOM_EXEC name=$toolName result=empty_body")
+                    return@withContext "自定义接口「${matched.name}」已调用成功，但没有返回内容"
+                }
+                Log.i(TAG, "MCP_CUSTOM_EXEC name=$toolName result=ok len=${body.length}")
+                "自定义接口「${matched.name}」返回：${CustomApiTools.truncateResponse(body)}"
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "MCP_CUSTOM_EXEC name=$toolName result=error: ${e.message}")
+            "自定义接口「${matched.name}」调用失败：${e.message ?: "网络异常"}"
+        }
+    }
 
     /**
      * 检查权限是否授予
@@ -481,7 +540,24 @@ class CommandExecutor(private val context: Context) {
                         "正在搜索音乐：$query"
                     } else "搜索内容为空"
                 }
-                else -> "未知命令：$toolName"
+                else -> {
+                    // P1 修复②（根因报告 R1）：custom_* 前缀工具 = 用户自定义 API。
+                    // 与 tools/list 动态注入（MainViewModel）配对：宣告名 custom_<slug>，
+                    // 此处按同一 slug 逻辑反查用户配置并实际发起 API 请求。
+                    if (toolName.startsWith(CustomApiTools.TOOL_NAME_PREFIX)) {
+                        val query = arguments["query"] ?: arguments["q"] ?: arguments["text"]
+                            ?: arguments["keyword"] ?: arguments["content"] ?: ""
+                        if (asyncCallback != null) {
+                            CoroutineScope(Dispatchers.IO).launch {
+                                val result = executeCustomApi(toolName, query)
+                                asyncCallback(result)
+                            }
+                            "正在调用自定义接口..."
+                        } else "自定义接口调用需要异步支持"
+                    } else {
+                        "未知命令：$toolName"
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "execute $toolName failed: ${e.message}", e)
@@ -636,5 +712,17 @@ class CommandExecutor(private val context: Context) {
         if (query.isBlank()) return null
         Log.d(TAG, "Search music for play: $query")
         return apiService.searchMusicForPlay(query)
+    }
+
+    /**
+     * B站源音乐重搜（P1-E 播放失败「一跳降级」专用，内置API迭代⑦）。
+     * 仅走 B站单通道、不含网易云兜底——保证降级链路无循环回退；
+     * 由 MainViewModel play_music 分支经 MusicPlayerManager.onPlayErrorOnce 触发。
+     * @return 可播放的 MusicInfo，未找到/失败返回 null
+     */
+    suspend fun searchBilibiliMusicForPlay(query: String): com.xiaozhi.android.control.MusicInfo? {
+        if (query.isBlank()) return null
+        Log.d(TAG, "Search bilibili music for play (P1-E fallback): $query")
+        return apiService.searchMusicBilibili(query)
     }
 }

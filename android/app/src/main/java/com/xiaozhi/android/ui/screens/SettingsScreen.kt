@@ -565,7 +565,10 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("API 管理", fontWeight = FontWeight.Medium)
                         Text(
-                            "查看并管理 APP 调用的所有 API（内置可改地址，自定义可增删）",
+                            // 文案纠偏（④）：原「管理 APP 调用的所有 API」存在双重误导——
+                            // ① 内置 API 是功能数据源地址（改地址≠新增 AI 工具）；
+                            // ② 自定义 API 保存后才是 AI 可调用的工具。现明确两者边界。
+                            "内置 API：功能数据源地址，可改不可删；自定义 API：可增删，保存后自动宣告给 AI 语音调用",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
